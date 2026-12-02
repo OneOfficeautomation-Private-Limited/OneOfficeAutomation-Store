@@ -1,0 +1,99 @@
+name: Deploy store
+
+# Tests and packs store.oneofficeautomation.com (the app with its production packages, exactly as in the lock file)
+# and puts it on the VPS, where deploy-node.sh backs up the database, switches the release, reloads the PM2 process and
+# checks /healthz (and puts the previous release back if that fails).
+# Runs when the store app, the shared core or the shared brand changes, or by hand (deploy, or roll back to an earlier release).
+
+on:
+  push:
+    branches: [main]
+    paths: [apps/store/**, packages/portal-core/**, packages/brand/**, package-lock.json, deploy/pack-node.sh, .github/workflows/deploy-store.yml]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Deploy, or roll back to an earlier release
+        type: choice
+        options: [deploy, rollback]
+        default: deploy
+      release:
+        description: "Rollback only: the release to go back to (empty: the one before)"
+        required: false
+
+concurrency:
+  group: deploy-store
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Tests
+        run: npm test --workspace apps/store
+      - name: Pack the release
+        run: bash deploy/pack-node.sh store "$RUNNER_TEMP/release"
+      - name: Start the packed release once (SQLite in memory)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          SQLITE_FILE=:memory: STORE_DATA_DIR="$RUNNER_TEMP/data" STORE_PORT=3199 node src/server.mjs > "$RUNNER_TEMP/run.log" 2>&1 &
+          PID=$!
+          for _ in $(seq 1 20); do [ "$(curl -fsS http://127.0.0.1:3199/healthz 2>/dev/null || true)" = ok ] && break; sleep 1; done
+          code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3199/items)"
+          kill "$PID" || true
+          cat "$RUNNER_TEMP/run.log"
+          [ "$code" = 200 ] || { echo "The packed release did not answer (/items: $code)" >&2; exit 1; }
+          rm -rf "$RUNNER_TEMP/data"
+      - name: Archive
+        run: tar -czf release.tgz -C "$RUNNER_TEMP/release" .
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+      - name: Upload and activate
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          USER: ${{ secrets.VPS_USER }}
+          PORT: ${{ secrets.VPS_PORT || '22' }}
+          RELEASE: ${{ github.sha }}-${{ github.run_number }}
+        run: |
+          scp -i ~/.ssh/id_deploy -P "$PORT" -o BatchMode=yes release.tgz "$USER@$HOST:/srv/portals/store/incoming/$RELEASE.tgz"
+          ssh -i ~/.ssh/id_deploy -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes "$USER@$HOST" "/srv/portals/bin/deploy-node.sh store $RELEASE"
+
+  rollback:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'rollback'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+      - name: Roll back
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          USER: ${{ secrets.VPS_USER }}
+          PORT: ${{ secrets.VPS_PORT || '22' }}
+          TARGET: ${{ inputs.release }}
+        run: |
+          case "$TARGET" in *[!A-Za-z0-9._-]*) echo "Bad release id" >&2; exit 2 ;; esac
+          ssh -i ~/.ssh/id_deploy -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes "$USER@$HOST" "/srv/portals/bin/rollback-node.sh store $TARGET"
