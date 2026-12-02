@@ -1,0 +1,242 @@
+// Publishers: who may publish (D19, 3 Dec 2026: ONEOFFICEAUTOMATION staff, and partners a reviewer approves). A signed-in
+// person applies for a publisher name; a reviewer approves or refuses it. The publisher's members manage its items; its
+// public key (from `ooa toolkit keygen`) checks the signature of every toolkit it uploads.
+import { html, field, textBlock } from '@ooa-portals/portal-core/html.mjs';
+import { render, need, str, int, notFound, forbidden } from '@ooa-portals/portal-core/app.mjs';
+import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
+import { has } from '@ooa-portals/portal-core/rbac.mjs';
+import { validEmail } from '@ooa-portals/portal-core/mail.mjs';
+import { form, input, button, textarea, table, when, badge } from '@ooa-portals/portal-core/ui.mjs';
+import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
+import { publicKeyOf, keyFingerprint } from '../lib/checks.mjs';
+
+export const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,59}$/;
+export const slugify = (s) => String(s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+const urlOk = (u) => !u || /^https:\/\/[^\s<>"]+$/.test(u);
+
+/** The publishers a person belongs to. */
+export async function publishersOf(db, userId) {
+  return db.all('SELECT p.*, m.owner FROM publisher_members m JOIN publishers p ON p.id = m.publisher_id WHERE m.user_id = ? ORDER BY p.name', [userId]);
+}
+/** May the person manage this publisher's items? (items.publish with reach "all", or a member with items.publish). */
+export async function canPublishFor(ctx, publisherId) {
+  const u = ctx.user;
+  if (!u || !has(u, 'items.publish')) return false;
+  if (u.access.grants.get('items.publish').has('all')) return true;
+  // a member publishes only while the publisher stays approved (a refused publisher's members may still hold the role)
+  return Boolean(await ctx.S.db.get("SELECT m.id FROM publisher_members m JOIN publishers p ON p.id = m.publisher_id WHERE m.publisher_id = ? AND m.user_id = ? AND p.status = 'approved'", [publisherId, u.id]));
+}
+const isOwner = async (ctx, p) => (ctx.user?.access.grants.get('items.publish')?.has('all'))
+  || Boolean(await ctx.S.db.get('SELECT id FROM publisher_members WHERE publisher_id = ? AND user_id = ? AND owner = 1', [p.id, ctx.user?.id ?? 0]));
+
+/** People to tell about something waiting for review. */
+export async function reviewers(db, perm) {
+  return db.all(`SELECT DISTINCT u.* FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN role_permissions rp ON rp.role_id = ur.role_id
+    WHERE rp.permission = ? AND u.status = 'active'`, [perm]);
+}
+export async function membersOf(db, publisherId) {
+  return db.all("SELECT u.* FROM publisher_members m JOIN users u ON u.id = m.user_id WHERE m.publisher_id = ? AND u.status = 'active'", [publisherId]);
+}
+
+export const publishersModule = {
+  id: 'publishers',
+  name: 'Publishers',
+  depends: ['accounts'],
+  migrations: [{
+    id: '001',
+    tables: [
+      tbl('publishers', {
+        id: 'id', slug: 'str:60!', name: 'str:200!', website: 'str:300', about: 'text', status: "str:20!='pending'", public_key: 'str:200',
+        created_by: 'ref', created_at: 'time!', decided_by: 'ref', decided_at: 'time', decision_note: 'text',
+      }, { unique: [['slug']], indexes: [['status']] }),
+      tbl('publisher_members', { id: 'id', publisher_id: 'ref!', user_id: 'ref!', owner: 'bool!', created_at: 'time!' }, { unique: [['publisher_id', 'user_id']], indexes: [['user_id']] }),
+    ],
+  }],
+  permissions: [
+    { key: 'publishers.apply', label: 'Apply to publish', group: 'Store' },
+    { key: 'publishers.review', label: 'Approve or refuse publishers', group: 'Review' },
+    { key: 'items.publish', label: 'Publish templates and toolkits', group: 'Store', scopes: ['own', 'all'] },
+  ],
+  roles: [
+    { code: 'admin', grants: { 'publishers.apply': 'all', 'publishers.review': 'all', 'items.publish': 'all' } },
+    { code: 'store_reviewer', name: 'Store reviewer', audience: 'staff', description: 'Reviews publishers, new versions and reports; signs off the catalogue.', grants: { 'publishers.review': 'all', 'publishers.apply': 'all' } },
+    { code: 'member', name: 'Member', audience: 'member', description: 'Everyone with an account: downloads, reports, may apply to publish.', grants: { 'publishers.apply': 'all' } },
+    { code: 'publisher', name: 'Publisher', audience: 'member', description: "Publishes for the publishers they belong to.", grants: { 'items.publish': 'own' } },
+  ],
+  templates: [
+    { key: 'publisher.applied', label: 'Publisher application (to reviewers)', subject: 'Publisher waiting: {{publisher}}', body: '{{name}} <{{email}}> applied to publish as "{{publisher}}" ({{slug}}).\n\n{{about}}\n\nApprove or refuse: {{site}}/review/publishers/{{id}}\n' },
+    { key: 'publisher.approved', label: 'Publisher approved', subject: 'You can publish as {{publisher}}', body: 'Hello {{name}},\n\n"{{publisher}}" is approved. Add your first template or toolkit: {{site}}/publish\n' },
+    { key: 'publisher.refused', label: 'Publisher refused', subject: 'Your publisher application: {{publisher}}', body: 'Hello {{name}},\n\nWe could not approve "{{publisher}}".{{reason}}\n' },
+  ],
+  setupLinks: () => [{ group: 'Store', href: '/review/publishers', label: 'Publishers', perm: 'publishers.review' }],
+  async seed(S) {
+    if (!(await S.db.get("SELECT id FROM publishers WHERE slug = 'oneofficeautomation'"))) {
+      await S.db.insert('publishers', { slug: 'oneofficeautomation', name: 'ONEOFFICEAUTOMATION', website: 'https://oneofficeautomation.com', about: 'Templates and toolkits made by ONEOFFICEAUTOMATION.', status: 'approved', created_at: now(), decided_at: now() });
+    }
+  },
+  routes(r, S) {
+    const db = S.db;
+
+    // ---- public publisher page and key ----
+    r.get('/publishers/:slug', async (req, res) => {
+      const ctx = req.ctx;
+      const p = await db.get('SELECT * FROM publishers WHERE slug = ?', [str(req.params.slug, 60)]);
+      if (!p || (p.status !== 'approved' && !(await canPublishFor(ctx, p.id)) && !has(ctx.user, 'publishers.review'))) return notFound(ctx);
+      const items = await db.all("SELECT * FROM items WHERE publisher_id = ? AND status = 'live' ORDER BY name", [p.id]);
+      const mine = await canPublishFor(ctx, p.id);
+      render(ctx, {
+        title: p.name,
+        body: html`<h1>${p.name}</h1>
+<p class="muted">Publisher <span class="mono">${p.slug}</span>${p.website ? html` · <a href="${p.website}" rel="noopener nofollow">${p.website}</a>` : ''}${p.status !== 'approved' ? html` · ${badge(p.status, 'warn')}` : ''}${mine ? html` · <a href="/publishers/${p.slug}/manage">Manage</a>` : ''}</p>
+${p.about ? html`<p>${textBlock(p.about)}</p>` : ''}
+${p.public_key ? html`<section class="card"><h2>Toolkit signing key</h2><p>Toolkits from this publisher are signed with this key. To install them, an administrator adds it once under <strong>Toolkits &gt; Publishers</strong> in One CommandCenter.</p>
+<p class="mono small">${p.public_key}</p><p>Fingerprint <span class="mono">${keyFingerprint(p.public_key)}</span> · <a href="/publishers/${p.slug}/key.pub">Download ${p.slug}.pub</a></p></section>` : ''}
+<h2>Items</h2>${items.length ? html`<div class="cards">${items.map((i) => html`<a class="item-card" href="/items/${i.slug}"><strong>${i.name}</strong><span class="muted">${i.summary}</span></a>`)}</div>` : html`<p class="muted">Nothing published yet.</p>`}`,
+      });
+    });
+    r.get('/publishers/:slug/key.pub', async (req, res) => {
+      const p = await db.get("SELECT * FROM publishers WHERE slug = ? AND status = 'approved'", [str(req.params.slug, 60)]);
+      if (!p?.public_key) return notFound(req.ctx);
+      res.set({ 'Content-Disposition': `attachment; filename="${p.slug}.pub"`, 'Cache-Control': 'public, max-age=600' }).type('text/plain').send(`${p.public_key}\n`);
+    });
+
+    // ---- apply ----
+    r.post('/publish/apply', need('publishers.apply'), async (req, res) => {
+      const ctx = req.ctx;
+      const name = str(req.body.name, 200);
+      const slug = str(req.body.slug, 60).toLowerCase() || slugify(name);
+      const website = str(req.body.website, 300);
+      const about = str(req.body.about, 4000);
+      if (!name || !SLUG_RE.test(slug)) return ctx.redirect('/publish', 'Give a name and a publisher id of 2-60 lower-case letters, digits and -.', 'error');
+      if (!urlOk(website)) return ctx.redirect('/publish', 'The website must be an https:// address.', 'error');
+      if (await db.get('SELECT id FROM publishers WHERE slug = ?', [slug])) return ctx.redirect('/publish', `The publisher id "${slug}" is taken. Choose another.`, 'error');
+      const pending = await db.get("SELECT COUNT(*) AS n FROM publishers WHERE created_by = ? AND status = 'pending'", [ctx.user.id]);
+      if (Number(pending.n) >= 3) return ctx.redirect('/publish', 'You already have applications waiting.', 'error');
+      const id = await db.insert('publishers', { slug, name, website: website || null, about: about || null, status: 'pending', created_by: ctx.user.id, created_at: now() });
+      await db.insert('publisher_members', { publisher_id: id, user_id: ctx.user.id, owner: 1, created_at: now() });
+      await ctx.audit('publisher.apply', 'publisher', id, { slug });
+      for (const rv of await reviewers(db, 'publishers.review')) {
+        await S.mail.queue({ to: rv.email, template: 'publisher.applied', locale: rv.locale, vars: { name: ctx.user.name, email: ctx.user.email, publisher: name, slug, about: about ?? '', id } });
+      }
+      await ctx.redirect('/publish', 'Thank you. A reviewer checks the application; you get an e-mail.');
+    });
+
+    // ---- manage a publisher (members, key, details) ----
+    const managed = async (ctx, slug) => {
+      const p = await db.get('SELECT * FROM publishers WHERE slug = ?', [str(slug, 60)]);
+      if (!p) return { miss: true };
+      if (!(await canPublishFor(ctx, p.id)) && !(has(ctx.user, 'publishers.review'))) return { deny: true };
+      return { p };
+    };
+    r.get('/publishers/:slug/manage', need(), async (req, res) => {
+      const ctx = req.ctx;
+      const { p, miss, deny } = await managed(ctx, req.params.slug);
+      if (miss) return notFound(ctx);
+      if (deny) return forbidden(ctx);
+      const owner = await isOwner(ctx, p);
+      const members = await db.all('SELECT u.id, u.name, u.email, m.owner FROM publisher_members m JOIN users u ON u.id = m.user_id WHERE m.publisher_id = ? ORDER BY u.name', [p.id]);
+      render(ctx, {
+        title: `Manage ${p.name}`,
+        body: html`<h1>${p.name}</h1><p class="muted"><span class="mono">${p.slug}</span> · ${badge(p.status, p.status === 'approved' ? 'ok' : 'warn')} · <a href="/publishers/${p.slug}">Public page</a></p>
+<div class="cols">
+<section class="card"><h2>Details</h2>${owner ? form(ctx, `/publishers/${p.slug}/manage`, html`
+${field('Name', input('name', p.name, { required: true }))}
+${field('Website', input('website', p.website, { max: 300, placeholder: 'https://' }))}
+${field('About', textarea('about', p.about, { rows: 4, max: 4000 }))}
+${field('Toolkit signing key', textarea('public_key', p.public_key, { rows: 2, max: 200 }), html`The one line in <span class="mono">${p.slug}.pub</span> from <span class="mono">ooa toolkit keygen --publisher ${p.slug}</span>. Needed for toolkits; never paste the private key.`)}
+<p>${button('Save')}</p>`) : html`<p class="muted">Only the publisher's owners change these.</p>`}</section>
+<section class="card"><h2>Members</h2>${table(members, [
+  { label: 'Name', cell: (m) => html`${m.name} <span class="muted">${m.email}</span>` },
+  { label: '', cell: (m) => (Number(m.owner) ? badge('Owner') : '') },
+  { label: '', cell: (m) => (owner && m.id !== ctx.user.id ? form(ctx, `/publishers/${p.slug}/members/${m.id}/remove`, button('Remove', { kind: 'secondary' }), { cls: 'inline' }) : '') },
+])}${owner ? form(ctx, `/publishers/${p.slug}/members`, html`${field('Add a member (the e-mail of an account in the store)', input('email', '', { type: 'email', required: true, max: 254 }))}<p>${button('Add', { kind: 'secondary' })}</p>`) : ''}</section>
+</div>`,
+      });
+    });
+    r.post('/publishers/:slug/manage', need(), async (req, res) => {
+      const ctx = req.ctx;
+      const { p, miss, deny } = await managed(ctx, req.params.slug);
+      if (miss) return notFound(ctx);
+      if (deny || !(await isOwner(ctx, p))) return forbidden(ctx);
+      const website = str(req.body.website, 300);
+      const key = str(req.body.public_key, 200).replace(/\s+/g, '');
+      if (!urlOk(website)) return ctx.redirect(`/publishers/${p.slug}/manage`, 'The website must be an https:// address.', 'error');
+      if (key && !publicKeyOf(key)) return ctx.redirect(`/publishers/${p.slug}/manage`, 'That is not an Ed25519 public key. Paste the line from the .pub file that ooa toolkit keygen wrote.', 'error');
+      await db.update('publishers', p.id, { name: str(req.body.name, 200) || p.name, website: website || null, about: str(req.body.about, 4000) || null, public_key: key || null });
+      await ctx.audit('publisher.update', 'publisher', p.id, { key_changed: (key || null) !== p.public_key });
+      await ctx.redirect(`/publishers/${p.slug}/manage`, 'Saved.');
+    });
+    r.post('/publishers/:slug/members', need(), async (req, res) => {
+      const ctx = req.ctx;
+      const { p, miss, deny } = await managed(ctx, req.params.slug);
+      if (miss) return notFound(ctx);
+      if (deny || !(await isOwner(ctx, p))) return forbidden(ctx);
+      const email = str(req.body.email, 254).toLowerCase();
+      const u = validEmail(email) ? await db.get("SELECT * FROM users WHERE email = ? AND status = 'active'", [email]) : null;
+      if (!u) return ctx.redirect(`/publishers/${p.slug}/manage`, 'No active account has that e-mail address. Ask the person to make one first.', 'error');
+      if (!(await db.get('SELECT id FROM publisher_members WHERE publisher_id = ? AND user_id = ?', [p.id, u.id]))) {
+        await db.insert('publisher_members', { publisher_id: p.id, user_id: u.id, owner: 0, created_at: now() });
+        if (p.status === 'approved') await grantRoles(db, u.id, ['publisher']);
+      }
+      await ctx.audit('publisher.member_add', 'publisher', p.id, { user: u.id });
+      await ctx.redirect(`/publishers/${p.slug}/manage`, `${u.name} added.`);
+    });
+    r.post('/publishers/:slug/members/:uid/remove', need(), async (req, res) => {
+      const ctx = req.ctx;
+      const { p, miss, deny } = await managed(ctx, req.params.slug);
+      if (miss) return notFound(ctx);
+      if (deny || !(await isOwner(ctx, p))) return forbidden(ctx);
+      const uid = int(req.params.uid);
+      if (uid === ctx.user.id) return ctx.redirect(`/publishers/${p.slug}/manage`, 'You cannot remove yourself.', 'error');
+      await db.run('DELETE FROM publisher_members WHERE publisher_id = ? AND user_id = ?', [p.id, uid]);
+      await ctx.audit('publisher.member_remove', 'publisher', p.id, { user: uid });
+      await ctx.redirect(`/publishers/${p.slug}/manage`, 'Removed.');
+    });
+
+    // ---- review of applications ----
+    r.get('/review/publishers', need('publishers.review'), async (req, res) => {
+      const ctx = req.ctx;
+      const list = await db.all("SELECT p.*, u.name AS by_name, u.email AS by_email FROM publishers p LEFT JOIN users u ON u.id = p.created_by ORDER BY CASE WHEN p.status = 'pending' THEN 0 ELSE 1 END, p.created_at DESC");
+      render(ctx, {
+        title: 'Publishers', wide: true,
+        body: html`<h1>Publishers</h1>${table(list, [
+          { label: 'Publisher', cell: (p) => html`<a href="/review/publishers/${p.id}">${p.name}</a> <span class="mono muted">${p.slug}</span>` },
+          { label: 'Asked by', cell: (p) => (p.by_name ? html`${p.by_name} <span class="muted">${p.by_email}</span>` : html`<span class="muted">—</span>`) },
+          { label: 'Since', cell: (p) => when(ctx, p.created_at) },
+          { label: 'State', cell: (p) => badge(p.status, p.status === 'approved' ? 'ok' : p.status === 'pending' ? 'warn' : 'bad') },
+        ])}`,
+      });
+    });
+    r.get('/review/publishers/:id', need('publishers.review'), async (req, res) => {
+      const ctx = req.ctx;
+      const p = await db.get('SELECT * FROM publishers WHERE id = ?', [int(req.params.id)]);
+      if (!p) return notFound(ctx);
+      const by = p.created_by ? await db.get('SELECT * FROM users WHERE id = ?', [p.created_by]) : null;
+      render(ctx, {
+        title: p.name,
+        body: html`<h1>${p.name}</h1><dl class="kv"><dt>Publisher id</dt><dd class="mono">${p.slug}</dd><dt>State</dt><dd>${p.status}</dd>
+<dt>Asked by</dt><dd>${by ? html`${by.name} · ${by.email}` : '—'}</dd><dt>Website</dt><dd>${p.website ? html`<a href="${p.website}" rel="noopener nofollow">${p.website}</a>` : '—'}</dd>
+<dt>About</dt><dd>${p.about ? textBlock(p.about) : '—'}</dd>${p.decision_note ? html`<dt>Note</dt><dd>${p.decision_note}</dd>` : ''}</dl>
+${form(ctx, `/review/publishers/${p.id}`, html`${field('Note (sent to the applicant when refused)', input('note', '', { max: 1000 }))}
+<p class="row">${p.status !== 'approved' ? button('Approve', { name: 'decision', value: 'approve' }) : ''} ${p.status !== 'refused' ? button(p.status === 'approved' ? 'Suspend' : 'Refuse', { kind: 'danger', name: 'decision', value: 'refuse' }) : ''}</p>`)}`,
+      });
+    });
+    r.post('/review/publishers/:id', need('publishers.review'), async (req, res) => {
+      const ctx = req.ctx;
+      const p = await db.get('SELECT * FROM publishers WHERE id = ?', [int(req.params.id)]);
+      if (!p) return notFound(ctx);
+      const approve = req.body.decision === 'approve';
+      const note = str(req.body.note, 1000);
+      await db.update('publishers', p.id, { status: approve ? 'approved' : 'refused', decided_by: ctx.user.id, decided_at: now(), decision_note: note || null });
+      const members = await db.all('SELECT u.* FROM publisher_members m JOIN users u ON u.id = m.user_id WHERE m.publisher_id = ?', [p.id]);
+      for (const m of members) {
+        if (approve) await grantRoles(db, m.id, ['publisher']);
+        await S.mail.queue({ to: m.email, template: approve ? 'publisher.approved' : 'publisher.refused', locale: m.locale, vars: { name: m.name, publisher: p.name, reason: note ? ` ${note}` : '' } });
+      }
+      // a refused or suspended publisher's items leave the store (they can come back after a new approval)
+      if (!approve) await db.run("UPDATE items SET status = 'withdrawn', withdrawn_reason = ? WHERE publisher_id = ? AND status = 'live'", ['The publisher was suspended.', p.id]);
+      await ctx.audit(approve ? 'publisher.approve' : 'publisher.refuse', 'publisher', p.id, { note });
+      await ctx.redirect('/review/publishers', approve ? `${p.name} approved.` : `${p.name} refused.`);
+    });
+  },
+};

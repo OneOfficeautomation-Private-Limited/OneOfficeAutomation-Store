@@ -1,0 +1,18 @@
+{
+  "name": "@ooa-portals/store",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Store portal: templates and toolkits to browse, publish, review and download (free items, phase 1)",
+  "type": "module",
+  "engines": {
+    "node": ">=20.6"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "seed:sample": "node scripts/seed-sample.mjs",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@ooa-portals/portal-core": "0.1.0"
+  }
+}

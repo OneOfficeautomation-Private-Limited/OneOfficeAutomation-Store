@@ -1,3 +1,81 @@
-# store portal
+# Store portal (store.oneofficeautomation.com)
 
-Placeholder: built in a later step. See the main README for the plan.
+Templates (agent bundles) and toolkits (signed jars) for One CommandCenter, published by ONEOFFICEAUTOMATION and by
+partners a reviewer approves. Phase 1 is free items only; paid items wait for decisions D21 and D22. Node (Express 5) on
+MySQL 8 on the server, SQLite for tests and local runs, on the shared core in `packages/portal-core` (the same accounts,
+roles, settings, lists, mail texts and audit log as the support portal). Pages are plain HTML with no scripts.
+
+## Who does what
+
+| Person | Can |
+|---|---|
+| Anyone | Browse and search, open item pages and version history, read the publisher pages |
+| Member (anyone with an account; no approval) | Download (each download is recorded), report an item, apply to publish |
+| Publisher (a member of an approved publisher) | List items, add screenshots, upload versions, send them for review, withdraw an item, manage the publisher's members and signing key |
+| Store reviewer | Approve or refuse publishers and versions (with a checklist), handle reports, withdraw or restore items, publish the signed template catalogue |
+| Administrator | Everything, including people and their roles, settings, lists, roles and the audit log |
+
+Roles and their permissions can be changed under **Setup > Roles and permissions**; people get roles under
+**Setup > People and their roles**.
+
+## Parts
+
+| Part | What it does |
+|---|---|
+| Accounts and sign-in | E-mail and password, Google, GitHub; an account is active once its e-mail address is confirmed |
+| People | Find people, give or take roles, switch an account off or on, invite staff |
+| Publishers | Apply with a publisher id (names the toolkit signing key, cannot change); a reviewer approves or refuses; members and owners; the public key from `ooa toolkit keygen`, served at `/publishers/<id>/key.pub` |
+| Templates and toolkits | Browse (search, kind, category, "works with version", newest / most downloaded), item page, listing, screenshots (PNG, JPEG, WebP, checked by their first bytes), versions; categories and licences are editable lists |
+| Review and catalogue | Review queue, version review with the automatic checks and a checklist, reports, withdraw and restore, the signed template catalogue, `/catalogue/toolkits.json` |
+| Administration | Settings, lists, roles, mail texts and outbox, audit log |
+
+## Automatic checks on every upload
+
+- **Template** (the `.json` that Export gives in the product, on Build > Agents, Public tab): format and version, every
+  agent's SHA-256 and the bundle checksum (so a hand-edited file fails), every agent readable, no value typed in under a
+  secret-looking name (password, token, api key, ...; a `$variable` or a vault credential is fine), no secret-looking
+  variable with a default, at most 200 agents, toolkits used. The virus scan runs on the file when `files.clamd` is set.
+- **Toolkit** (the jar from `ooa toolkit sign`): a readable zip without unsafe paths, `META-INF/ooa-toolkit.json` present,
+  the class in the jar, signed as this publisher, and the Ed25519 signature checks out with the publisher's registered
+  key. The product checks the signature again when the jar is installed.
+
+A version with an error stays a draft and cannot be sent for review. Warnings go to the reviewer.
+
+## The template catalogue for the product
+
+The product lists templates from a signed file (`templates.json`, format `ooa-templates-1`) and checks it with the
+ONEOFFICEAUTOMATION public key, so the store never holds the private key:
+
+1. **Review > Signed template catalogue > Download folder**: the approved current version of every live template, one
+   folder each, in the layout `ooa release templates` reads.
+2. On the vendor PC: `ooa release templates --dir FOLDER --key "%USERPROFILE%\OOA License Keys\private.key" --out templates.json`.
+3. Upload `templates.json` there. The store checks the signature and that every template matches its approved version,
+   then serves it unchanged at `/catalogue/templates.json` (point the product's **Template catalogue** setting at it).
+
+After a template is approved, withdrawn or put back, the page says the catalogue needs signing again. The catalogue is
+public (the product fetches it without signing in), so the approved templates in it can be read without an account,
+while downloads from the site need one. Toolkits are listed, unsigned, at `/catalogue/toolkits.json`; each jar carries
+its own signature.
+
+## Run it locally
+
+Node 22.13 or later (for `node:sqlite`; the server runs Node 20.6 or later with MySQL).
+
+```
+npm install                                   # once, at the repository root
+npm run seed:sample --workspace apps/store    # sample people, publishers and items; sign-ins in apps/store/data/sample-logins.txt
+npm start --workspace apps/store              # http://localhost:3102
+npm test --workspace apps/store
+```
+
+Settings come from the environment (`src/config.mjs`): `STORE_BASE_URL`, `STORE_PORT` (3102), `STORE_DATA_DIR`,
+`STORE_SETUP_TOKEN` (24+ characters: creates the first administrator at `/setup`), `DB_DIALECT=mysql` with `DB_HOST`,
+`DB_PORT`, `DB_NAME` (`ooa_store`), `DB_USER`, `DB_PASSWORD`, `SMTP_URL`, `MAIL_FROM`, `GOOGLE_CLIENT_ID` /
+`GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`, and `VENDOR_PUBLIC_KEY` (built in; only if the vendor
+key is ever replaced). Server setup: `docs/SETUP.md`.
+
+## Later
+
+- "Get from Store" inside the product (a separate list of changes in the Platform).
+- Ratings and reviews.
+- Paid items (phase 2), after D21 and D22.

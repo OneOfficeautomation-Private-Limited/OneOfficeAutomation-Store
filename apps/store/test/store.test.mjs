@@ -1,0 +1,379 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { generateKeyPairSync, sign, createHash } from 'node:crypto';
+import { createDb, now } from '@ooa-portals/portal-core/db.mjs';
+import { createApp } from '@ooa-portals/portal-core/app.mjs';
+import { hashPassword } from '@ooa-portals/portal-core/auth.mjs';
+import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
+import { modules } from '../src/modules/index.mjs';
+import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
+import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions } from '../src/lib/checks.mjs';
+
+const quiet = { info() {}, warn() {}, error(m) { if (!/job /.test(m)) console.error(m); } };
+const PW = 'correct-horse-battery-9';
+const sha = (s) => createHash('sha256').update(s).digest('hex');
+const keyPair = () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  return { pub: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), privateKey };
+};
+const vendor = keyPair();
+const acme = keyPair();
+let dir; let S; let db; let server; let base;
+const P = {};
+
+/** An agent bundle as the product's Export writes it. */
+function bundle(flows) {
+  const agents = flows.map((f, n) => {
+    const content = JSON.stringify(f);
+    return { path: `/Bots/Sample/agent${n + 1}`, bot_id: f.id, name: f.name, version: 1, production: true, included_as: 'chosen', sha256: sha(content), content };
+  });
+  return { format: 'ooa.bundle', format_version: 1, exported_at: '2026-12-01T00:00:00Z', exported_by: 'test', source: 'test', agents, checksum: bundleChecksum(agents) };
+}
+const flow = (name, args = { text: 'hello' }) => ({ id: `id-${name}`, name, variables: [], steps: [{ id: 's1', action: 'core/log', args }, { id: 's2', action: 'acme.excel/open', args: {} }] });
+/** A toolkit jar signed as `ooa toolkit sign` does (signature over the digest text). */
+function jar(publisher, privateKey, { cls = 'com.acme.Excel', tamper = false } = {}) {
+  const digest = sha(`${publisher}:${cls}`);
+  const signature = sign(null, Buffer.from(tamper ? digest.replace(/^./, (c) => (c === 'a' ? 'b' : 'a')) : digest, 'utf8'), privateKey).toString('base64');
+  return writeZip([
+    { name: 'META-INF/MANIFEST.MF', data: 'Manifest-Version: 1.0\n' },
+    { name: `${cls.replace(/\./g, '/')}.class`, data: Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52]) },
+    { name: 'META-INF/ooa-toolkit.json', data: JSON.stringify({ class: cls, publisher, digest, signature }) },
+  ]);
+}
+/** What `ooa release templates` makes from the folder: a feed signed with the given key. */
+function signFolder(zipBuf, privateKey, { change } = {}) {
+  const entries = readZip(zipBuf);
+  const files = new Map(entries.map((e) => [e.name, e.read().toString('utf8')]));
+  const templates = [];
+  for (const [name, text] of files) {
+    if (!name.endsWith('/template.json')) continue;
+    const id = name.split('/')[0];
+    const d = JSON.parse(text);
+    const agents = Object.entries(d.agents).map(([p, file]) => {
+      let content = files.get(`${id}/${file}`);
+      if (change) content = content.replace('hello', 'changed');
+      return { path: p, bot_id: 'x', name: 'x', version: 1, production: true, included_as: 'chosen', sha256: sha(content), content };
+    });
+    templates.push({ id, name: d.name, description: d.description, category: d.category, version: d.version, bundle: { format: 'ooa.bundle', format_version: 1, agents, checksum: bundleChecksum(agents) } });
+  }
+  const payload = Buffer.from(JSON.stringify({ catalog: 'ONEOFFICEAUTOMATION', created: '2026-12-03T10:00:00Z', templates }), 'utf8');
+  return JSON.stringify({ format: 'ooa-templates-1', payload: payload.toString('base64'), signature: sign(null, payload, privateKey).toString('base64') });
+}
+
+async function person(email, audience, roles) {
+  const id = await db.insert('users', { email, name: email.split('@')[0], password_hash: await hashPassword(PW), status: 'active', audience, email_verified: 1, created_at: now() });
+  await grantRoles(db, id, roles);
+  return id;
+}
+
+before(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'ooa-store-'));
+  db = await createDb(process.env.TEST_DB === 'mysql'
+    ? { dialect: 'mysql', host: process.env.DB_HOST ?? '127.0.0.1', port: Number(process.env.DB_PORT ?? 3306), user: process.env.DB_USER, password: process.env.DB_PASSWORD, database: process.env.DB_NAME }
+    : { dialect: 'sqlite' });
+  const config = { site: { id: 'store', name: 'ONEOFFICEAUTOMATION store', cookie: 'ooa_store', css: 'store.css', audiences: [['staff', 'Staff'], ['member', 'Members']] }, publicDir: path.resolve('public'), baseUrl: 'http://127.0.0.1:1', dataDir: dir, vendorPublicKey: vendor.pub };
+  const made = await createApp({ db, config, modules, log: quiet });
+  S = made.S;
+  P.admin = await person('admin@x.test', 'staff', ['admin']);
+  P.reviewer = await person('rev@x.test', 'staff', ['store_reviewer']);
+  P.m = await person('m@acme.test', 'member', ['member']);
+  P.other = await person('o@other.test', 'member', ['member']);
+  P.plain = await person('p@plain.test', 'member', ['member']);
+  await new Promise((ok) => { server = made.app.listen(0, '127.0.0.1', ok); });
+  base = `http://127.0.0.1:${server.address().port}`;
+  S.config.baseUrl = base;
+});
+after(async () => { server?.close(); await db.close(); await rm(dir, { recursive: true, force: true }); });
+
+function cookieJar() {
+  let cookie = '';
+  return {
+    async go(p, opts = {}) {
+      const r = await fetch(base + p, { redirect: 'manual', ...opts, headers: { ...(opts.headers ?? {}), ...(cookie ? { cookie } : {}) } });
+      for (const c of r.headers.getSetCookie?.() ?? []) if (c.startsWith('ooa_store=')) cookie = c.split(';')[0];
+      return r;
+    },
+    async csrf(p) { const h = await (await this.go(p)).text(); return h.match(/name="_csrf" value="([^"]+)"/)?.[1]; },
+    async post(p, fields, from = p) {
+      const _csrf = await this.csrf(from);
+      return this.go(p, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ _csrf, ...fields }) });
+    },
+    async upload(p, from, fields, file, name) {
+      const fd = new FormData();
+      fd.append('_csrf', await this.csrf(from));
+      for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+      fd.append('file', new Blob([file]), name);
+      return this.go(p, { method: 'POST', body: fd });
+    },
+    async flash(p) { return (await (await this.go(p)).text()).match(/class="flash[^"]*"[^>]*>([^<]*)/)?.[1] ?? ''; },
+  };
+}
+async function signedIn(email) {
+  const j = cookieJar();
+  const r = await j.post('/signin', { email, password: PW });
+  assert.equal(r.status, 303, `sign-in of ${email}`);
+  return j;
+}
+
+// ---------- the parts without HTTP ----------
+test('zip: what is written reads back; damaged content is caught', () => {
+  assert.equal(crc32(Buffer.from('123456789')), 0xcbf43926);
+  const z = writeZip([{ name: 'a/b.txt', data: 'hello' }, { name: 'c.bin', data: Buffer.alloc(1000, 7) }]);
+  const e = readZip(z);
+  assert.deepEqual(e.map((x) => x.name), ['a/b.txt', 'c.bin']);
+  assert.equal(e[0].read().toString(), 'hello');
+  assert.equal(e[1].read().length, 1000);
+  assert.deepEqual(writeZip([{ name: 'x', data: 'y' }]), writeZip([{ name: 'x', data: 'y' }]), 'the same input gives the same zip');
+  assert.throws(() => readZip(Buffer.from('not a zip at all, just some text here')), /not a zip/);
+});
+
+test('versions compare by number', () => {
+  assert.equal(compareVersions('1.10.0', '1.9.3') > 0, true);
+  assert.equal(compareVersions('1.0', '1.0.0'), 0);
+  assert.equal(compareVersions('0.2.0', '0.10') < 0, true);
+});
+
+test('template checks: a clean export passes; typed passwords, changed content and other files fail', () => {
+  const ok = checkTemplate(Buffer.from(JSON.stringify(bundle([flow('one')]))));
+  assert.deepEqual(ok.results.filter((r) => r.level === 'error'), []);
+  assert.deepEqual(ok.manifest.toolkits, ['acme.excel']);
+  const secret = checkTemplate(Buffer.from(JSON.stringify(bundle([flow('two', { password: 'hunter2', token: '$tok', api_key: { $credential: 'x' } })]))));
+  assert.equal(secret.results.filter((r) => r.level === 'error').length, 1, 'only the typed password; a $variable and a vault credential are fine');
+  const b = bundle([flow('three')]);
+  b.agents[0].content = b.agents[0].content.replace('hello', 'bye');
+  assert.ok(checkTemplate(Buffer.from(JSON.stringify(b))).results.some((r) => /does not match its SHA-256/.test(r.text)));
+  assert.ok(checkTemplate(Buffer.from('<html>')).results.some((r) => /not JSON/.test(r.text)));
+});
+
+test('toolkit checks: the publisher\'s signature must check out', () => {
+  const pub = { slug: 'acme', public_key: acme.pub };
+  assert.deepEqual(checkToolkit(jar('acme', acme.privateKey), pub).results.filter((r) => r.level === 'error'), []);
+  assert.ok(checkToolkit(jar('acme', acme.privateKey, { tamper: true }), pub).results.some((r) => /does not check out/.test(r.text)));
+  assert.ok(checkToolkit(jar('other', acme.privateKey), pub).results.some((r) => /signed as publisher "other"/.test(r.text)));
+  assert.ok(checkToolkit(jar('acme', vendor.privateKey), pub).results.some((r) => /does not check out/.test(r.text)), 'another key');
+  assert.ok(checkToolkit(jar('acme', acme.privateKey), { slug: 'acme', public_key: null }).results.some((r) => /no public key/.test(r.text)));
+  assert.ok(checkToolkit(Buffer.from('nope'), pub).results.some((r) => r.level === 'error'));
+});
+
+// ---------- the whole way, over HTTP ----------
+test('publisher: apply, approval by a reviewer, then publishing is allowed', async () => {
+  const m = await signedIn('m@acme.test');
+  assert.equal((await m.go('/publish/new/acme/template')).status, 403, 'not yet a publisher');
+  const r = await m.post('/publish/apply', { name: 'Acme Automation', slug: 'acme', website: 'https://acme.test', about: 'Excel agents' }, '/publish');
+  assert.equal(r.status, 303);
+  const p = await db.get("SELECT * FROM publishers WHERE slug = 'acme'");
+  assert.equal(p.status, 'pending');
+  const rv = await signedIn('rev@x.test');
+  assert.match(await (await rv.go('/review')).text(), /Acme Automation/);
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '' }, `/review/publishers/${p.id}`);
+  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'approved');
+  P.pub = p.id;
+  // the owner adds the signing key
+  const k = await m.post('/publishers/acme/manage', { name: 'Acme Automation', website: 'https://acme.test', about: 'Excel agents', public_key: acme.pub }, '/publishers/acme/manage');
+  assert.equal(k.status, 303);
+  assert.equal((await db.get('SELECT public_key FROM publishers WHERE id = ?', [p.id])).public_key, acme.pub);
+  assert.equal((await (await fetch(`${base}/publishers/acme/key.pub`)).text()).trim(), acme.pub);
+});
+
+test('template: listing, upload with checks, review with checklist, then live and downloadable', async () => {
+  const m = await signedIn('m@acme.test');
+  const made = await m.post('/publish/new/acme/template', { name: 'Invoice reader', slug: 'invoice-reader', summary: 'Reads invoices into Excel.', category: 'finance', licence: 'free-change', support: 'help@acme.test', description: 'Long text' }, '/publish/new/acme/template');
+  assert.equal(made.headers.get('location'), '/items/invoice-reader/edit');
+  assert.equal((await fetch(`${base}/items/invoice-reader`)).status, 404, 'a draft is not public');
+  // an upload with a typed password is kept as a draft with errors and cannot be sent
+  const bad = await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '1.0.0', min_product: '0.2.0' }, JSON.stringify(bundle([flow('x', { password: 'typed' })])), 'b.json');
+  assert.equal(bad.status, 303);
+  const badV = await db.get("SELECT * FROM item_versions WHERE version = '1.0.0'");
+  const sent = await m.post(`/items/invoice-reader/versions/${badV.id}/submit`, {}, '/items/invoice-reader/edit');
+  assert.equal(sent.status, 303);
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [badV.id])).status, 'draft');
+  await m.post(`/items/invoice-reader/versions/${badV.id}/delete`, {}, '/items/invoice-reader/edit');
+  // wrong kind of file
+  const exe = await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '1.0.0' }, 'MZ', 'tool.exe');
+  assert.equal(exe.status, 303);
+  assert.equal((await db.get("SELECT COUNT(*) AS n FROM item_versions WHERE version = '1.0.0'")).n, 0);
+  // a clean one
+  await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '1.0.0', min_product: '0.2.0', notes: 'First' }, JSON.stringify(bundle([flow('reader')])), 'b.json');
+  const v = await db.get("SELECT * FROM item_versions WHERE version = '1.0.0'");
+  assert.equal(v.status, 'draft');
+  await m.post(`/items/invoice-reader/versions/${v.id}/submit`, {}, '/items/invoice-reader/edit');
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+  assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'rev@x.test' AND subject LIKE 'To review:%'"), 'reviewers are told');
+  // review: the checklist is needed to approve, a reason to refuse
+  const rv = await signedIn('rev@x.test');
+  assert.match(await (await rv.go(`/review/versions/${v.id}`)).text(), /Automatic checks/);
+  await rv.post(`/review/versions/${v.id}`, { decision: 'approve' }, `/review/versions/${v.id}`);
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+  await rv.post(`/review/versions/${v.id}`, { decision: 'refuse', note: '' }, `/review/versions/${v.id}`);
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+  const ticks = Object.fromEntries((await S.lists.items('review_checklist')).map((c) => [`check_${c.code}`, 'on']));
+  await rv.post(`/review/versions/${v.id}`, { decision: 'approve', ...ticks }, `/review/versions/${v.id}`);
+  const item = await db.get("SELECT * FROM items WHERE slug = 'invoice-reader'");
+  assert.equal(item.status, 'live');
+  assert.equal(item.live_version_id, v.id);
+  assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'm@acme.test' AND subject LIKE 'Approved:%'"));
+  // anyone browses; downloading needs an account and is counted
+  const page = await (await fetch(`${base}/items/invoice-reader`)).text();
+  assert.match(page, /Invoice reader/);
+  assert.match(page, /Downloading needs an account/);
+  assert.match(await (await fetch(`${base}/items?q=invoice`)).text(), /Invoice reader/);
+  assert.doesNotMatch(await (await fetch(`${base}/items?product=0.1.0`)).text(), /Invoice reader/, 'needs 0.2.0 or later');
+  const anon = await fetch(`${base}/items/invoice-reader/versions/1.0.0/download`, { redirect: 'manual' });
+  assert.equal(anon.status, 303);
+  assert.match(anon.headers.get('location'), /^\/signin/);
+  const o = await signedIn('o@other.test');
+  const dl = await o.go('/items/invoice-reader/versions/1.0.0/download');
+  assert.equal(dl.status, 200);
+  assert.match(dl.headers.get('content-disposition'), /invoice-reader-1\.0\.0\.json/);
+  assert.equal(JSON.parse(await dl.text()).format, 'ooa.bundle');
+  assert.equal((await db.get('SELECT downloads FROM items WHERE id = ?', [item.id])).downloads, 1);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM downloads WHERE user_id = ?', [P.other])).n, 1);
+});
+
+test('access: another member cannot manage the item; a refused publisher cannot publish', async () => {
+  const o = await signedIn('o@other.test');
+  assert.equal((await o.go('/items/invoice-reader/edit')).status, 403);
+  const r = await o.upload('/items/invoice-reader/versions', '/items/invoice-reader', { version: '9.0.0' }, JSON.stringify(bundle([flow('x')])), 'b.json');
+  assert.equal(r.status, 403);
+  await o.post('/publish/apply', { name: 'Other Co', slug: 'other', about: '' }, '/publish');
+  const p = await db.get("SELECT * FROM publishers WHERE slug = 'other'");
+  const rv = await signedIn('rev@x.test');
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'refuse', note: 'Unknown company' }, `/review/publishers/${p.id}`);
+  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'refused');
+  assert.equal((await o.go('/publish/new/other/template')).status, 403);
+  // even with the publisher role (granted earlier, say), the applicant, a member of a refused publisher cannot publish for it
+  await grantRoles(db, P.other, ['publisher']);
+  const o2 = await signedIn('o@other.test');
+  assert.equal((await o2.go('/publish/new/other/template')).status, 404);
+  assert.equal((await o2.post('/publish/new', { publisher_id: String(p.id), kind: 'template' }, '/publish')).status, 403);
+  const plain = await signedIn('p@plain.test');
+  assert.equal((await plain.go('/review')).status, 403);
+  assert.equal((await plain.go('/review/catalogue')).status, 403);
+});
+
+test('toolkit: signed jar checked against the publisher key; listed in toolkits.json', async () => {
+  const m = await signedIn('m@acme.test');
+  const bad = await m.post('/publish/new/acme/toolkit', { name: 'Excel toolkit', slug: 'excel', summary: 'Excel actions.', category: 'it', licence: 'free-change', support: 'https://acme.test/help', toolkit_id: 'Bad Id' }, '/publish/new/acme/toolkit');
+  assert.equal(bad.headers.get('location'), '/publish/new/acme/toolkit');
+  await m.post('/publish/new/acme/toolkit', { name: 'Excel toolkit', slug: 'excel', summary: 'Excel actions.', category: 'it', licence: 'free-change', support: 'https://acme.test/help', toolkit_id: 'acme.excel' }, '/publish/new/acme/toolkit');
+  await m.upload('/items/excel/versions', '/items/excel/edit', { version: '1.0.0' }, jar('acme', acme.privateKey, { tamper: true }), 'excel.jar');
+  const t = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'excel'");
+  assert.ok(JSON.parse(t.checks).some((c) => c.level === 'error'), 'a changed jar fails');
+  await m.post(`/items/excel/versions/${t.id}/delete`, {}, '/items/excel/edit');
+  await m.upload('/items/excel/versions', '/items/excel/edit', { version: '1.0.0' }, jar('acme', acme.privateKey), 'excel.jar');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'excel'");
+  assert.ok(!JSON.parse(v.checks).some((c) => c.level === 'error'), JSON.stringify(v.checks));
+  await m.post(`/items/excel/versions/${v.id}/submit`, {}, '/items/excel/edit');
+  const rv = await signedIn('rev@x.test');
+  const ticks = Object.fromEntries((await S.lists.items('review_checklist')).map((c) => [`check_${c.code}`, 'on']));
+  await rv.post(`/review/versions/${v.id}`, { decision: 'approve', ...ticks }, `/review/versions/${v.id}`);
+  const list = await (await fetch(`${base}/catalogue/toolkits.json`)).json();
+  assert.equal(list.format, 'ooa-toolkits-1');
+  assert.equal(list.toolkits.length, 1);
+  assert.equal(list.toolkits[0].id, 'acme.excel');
+  assert.equal(list.toolkits[0].publisher_key, acme.pub);
+  const page = await (await fetch(`${base}/items/excel`)).text();
+  assert.match(page, /acme\.pub/);
+});
+
+test('catalogue: folder for signing, only an unchanged vendor-signed feed is published', async () => {
+  assert.equal((await fetch(`${base}/catalogue/templates.json`)).status, 404, 'none yet');
+  const rv = await signedIn('rev@x.test');
+  const zr = await rv.go('/review/catalogue/folder.zip');
+  assert.equal(zr.status, 200);
+  const zip = Buffer.from(await zr.arrayBuffer());
+  const names = readZip(zip).map((e) => e.name);
+  assert.ok(names.includes('invoice-reader/template.json'));
+  assert.ok(names.includes('invoice-reader/agents/001.json'));
+  const def = JSON.parse(readZip(zip).find((e) => e.name === 'invoice-reader/template.json').read().toString());
+  assert.equal(def.category, 'Finance');
+  assert.equal(def.version, '1.0.0');
+  // signed with another key, or with changed agents: refused
+  const other = keyPair();
+  await rv.upload('/review/catalogue', '/review/catalogue', {}, signFolder(zip, other.privateKey), 'templates.json');
+  assert.equal((await fetch(`${base}/catalogue/templates.json`)).status, 404);
+  await rv.upload('/review/catalogue', '/review/catalogue', {}, signFolder(zip, vendor.privateKey, { change: true }), 'templates.json');
+  assert.equal((await fetch(`${base}/catalogue/templates.json`)).status, 404);
+  // the real thing
+  const good = signFolder(zip, vendor.privateKey);
+  await rv.upload('/review/catalogue', '/review/catalogue', {}, good, 'templates.json');
+  const served = await fetch(`${base}/catalogue/templates.json`);
+  assert.equal(served.status, 200);
+  assert.equal(await served.text(), good, 'served exactly as signed');
+  const checked = checkCatalogue(good, vendor.pub, []);
+  assert.ok(checked.results.some((r) => /not an approved template/.test(r.text)), 'the check compares with what is approved');
+  assert.match(await (await rv.go('/review/catalogue')).text(), /Up to date/);
+});
+
+test('reports and withdrawal', async () => {
+  const o = await signedIn('o@other.test');
+  assert.equal((await fetch(`${base}/items/invoice-reader/report`, { redirect: 'manual' })).status, 303, 'needs sign-in');
+  await o.post('/items/invoice-reader/report', { reason: 'broken', details: 'Fails on PDF' }, '/items/invoice-reader/report');
+  const rep = await db.get('SELECT * FROM item_reports');
+  assert.equal(rep.reason, 'broken');
+  const rv = await signedIn('rev@x.test');
+  assert.match(await (await rv.go('/review/reports')).text(), /Fails on PDF/);
+  const item = await db.get("SELECT * FROM items WHERE slug = 'invoice-reader'");
+  await rv.post(`/review/items/${item.id}/withdraw`, { reason: 'Broken on PDFs' }, '/review/items');
+  assert.equal((await db.get('SELECT status FROM items WHERE id = ?', [item.id])).status, 'withdrawn');
+  assert.equal((await fetch(`${base}/items/invoice-reader`)).status, 404, 'gone from the store');
+  assert.equal((await o.go('/items/invoice-reader/versions/1.0.0/download')).status, 404);
+  assert.match(await (await rv.go('/review/catalogue')).text(), /Needs signing again/);
+  await rv.post(`/review/items/${item.id}/restore`, {}, '/review/items');
+  assert.equal((await db.get('SELECT status FROM items WHERE id = ?', [item.id])).status, 'live');
+  await rv.post(`/review/reports/${rep.id}/close`, { note: 'Fixed in 1.0.1' }, '/review/reports');
+  assert.equal((await db.get('SELECT status FROM item_reports WHERE id = ?', [rep.id])).status, 'closed');
+});
+
+test('a higher approved version becomes the current one', async () => {
+  const m = await signedIn('m@acme.test');
+  await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '1.1.0', notes: 'PDF fix' }, JSON.stringify(bundle([flow('reader2')])), 'b.json');
+  const v = await db.get("SELECT * FROM item_versions WHERE version = '1.1.0'");
+  await m.post(`/items/invoice-reader/versions/${v.id}/submit`, {}, '/items/invoice-reader/edit');
+  const rv = await signedIn('rev@x.test');
+  const ticks = Object.fromEntries((await S.lists.items('review_checklist')).map((c) => [`check_${c.code}`, 'on']));
+  await rv.post(`/review/versions/${v.id}`, { decision: 'approve', ...ticks }, `/review/versions/${v.id}`);
+  assert.equal((await db.get("SELECT live_version_id FROM items WHERE slug = 'invoice-reader'")).live_version_id, v.id);
+  const page = await (await fetch(`${base}/items/invoice-reader`)).text();
+  assert.match(page, /1\.1\.0/);
+  assert.match(page, /1\.0\.0/, 'history stays');
+});
+
+test('sign-up without approval: active with the member role once the e-mail is confirmed', async () => {
+  const j = cookieJar();
+  const r = await j.post('/signup', { name: 'New Person', email: 'new@new.test', password: PW, password2: PW, country: 'IN' }, '/signup');
+  assert.equal(r.status, 303);
+  const u = await db.get("SELECT * FROM users WHERE email = 'new@new.test'");
+  assert.ok(u, 'account made');
+  const mail = await db.get("SELECT * FROM mail_outbox WHERE to_addr = 'new@new.test' ORDER BY id DESC LIMIT 1");
+  const link = mail.body.match(/https?:\/\/\S+/)[0].replace(/^https?:\/\/[^/]+/, '');
+  await j.go(link);
+  const after = await db.get("SELECT * FROM users WHERE email = 'new@new.test'");
+  assert.equal(after.status, 'active');
+  assert.ok(await db.get("SELECT ur.id FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ? AND r.code = 'member'", [after.id]));
+});
+
+test('people: an administrator makes a reviewer and switches an account off; not on themselves', async () => {
+  const a = await signedIn('admin@x.test');
+  const role = await db.get("SELECT id FROM roles WHERE code = 'store_reviewer'");
+  const member = await db.get("SELECT id FROM roles WHERE code = 'member'");
+  await a.post(`/admin/people/${P.plain}`, { [`role_${role.id}`]: 'on', [`role_${member.id}`]: 'on' }, `/admin/people/${P.plain}`);
+  const p = await signedIn('p@plain.test');
+  assert.equal((await p.go('/review')).status, 200, 'now a reviewer');
+  await a.post(`/admin/people/${P.plain}/status`, { status: 'disabled' }, `/admin/people/${P.plain}`);
+  assert.equal((await p.go('/review')).status, 303, 'signed out at once');
+  assert.notEqual((await cookieJar().post('/signin', { email: 'p@plain.test', password: PW })).headers.get('location'), '/');
+  // the administrator cannot take their own role or switch themselves off
+  await a.post(`/admin/people/${P.admin}`, {}, `/admin/people/${P.admin}`);
+  assert.ok(await db.get("SELECT ur.id FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ? AND r.code = 'admin'", [P.admin]));
+  await a.post(`/admin/people/${P.admin}/status`, { status: 'disabled' }, `/admin/people/${P.admin}`);
+  assert.equal((await db.get('SELECT status FROM users WHERE id = ?', [P.admin])).status, 'active');
+  const r = await a.post('/admin/people/invite', { email: 'staff2@x.test', name: 'Staff Two', role: 'store_reviewer' }, '/admin/people');
+  assert.equal(r.status, 303);
+  assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'staff2@x.test'"));
+  const plain = await signedIn('m@acme.test');
+  assert.equal((await plain.go('/admin/people')).status, 403);
+});
