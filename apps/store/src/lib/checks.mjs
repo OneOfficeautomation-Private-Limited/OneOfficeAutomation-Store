@@ -124,6 +124,7 @@ export function checkToolkit(buf, publisher) {
   const cls = typeof d.class === 'string' ? d.class : '';
   if (!/^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+$/.test(cls)) err('The jar does not name its toolkit class.');
   else if (!byName.has(`${cls.replace(/\./g, '/')}.class`)) err(`The toolkit class ${cls} is not in the jar.`);
+  if (String(d.publisher).toLowerCase() === 'oneofficeautomation') err('The publisher name "oneofficeautomation" is reserved for the toolkits that come with the product. Sign it with your own publisher name.');
   if (d.publisher !== publisher.slug) err(`The jar is signed as publisher "${d.publisher}", not "${publisher.slug}". Sign it with this publisher's key.`);
   if (!/^[0-9a-f]{64}$/.test(String(d.digest ?? ''))) err('The jar has no valid digest.');
   if (!publisher.public_key) err('This publisher has no public key yet. Add it on the publisher page first.');

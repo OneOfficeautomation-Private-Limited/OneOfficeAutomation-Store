@@ -20,7 +20,8 @@ const feedPath = (S) => path.join(S.config.dataDir, 'catalogue', 'templates.json
 
 /** Live templates with their current version and its agents: what the signed catalogue must hold. */
 async function approvedTemplates(S) {
-  const rows = await S.db.all(`SELECT i.slug, i.name, i.summary, i.category, v.version, v.manifest, v.file_id FROM items i JOIN item_versions v ON v.id = i.live_version_id
+  const rows = await S.db.all(`SELECT i.slug, i.name, i.summary, i.category, v.version, v.min_product, v.manifest, v.file_id, p.name AS publisher_name
+    FROM items i JOIN item_versions v ON v.id = i.live_version_id JOIN publishers p ON p.id = i.publisher_id
     WHERE i.kind = 'template' AND i.status = 'live' ORDER BY i.slug`);
   return rows.map((r) => ({ ...r, agents: JSON.parse(r.manifest || '{}').agents ?? [] }));
 }
@@ -318,7 +319,9 @@ ${form(ctx, '/review/catalogue', html`${field('templates.json', html`<input type
           agents[a.path] = name;
           files.push({ name: `${t.slug}/${name}`, data: a.content });
         });
-        files.push({ name: `${t.slug}/template.json`, data: `${JSON.stringify({ name: t.name, description: t.summary, category: cats.get(t.category) ?? 'Other', version: t.version, agents }, null, 2)}\n` });
+        files.push({ name: `${t.slug}/template.json`, data: `${JSON.stringify({ name: t.name, description: t.summary, category: cats.get(t.category) ?? 'Other', version: t.version,
+          // the product shows who published it, links to its page here and checks the version it needs
+          publisher: t.publisher_name, page: `${S.config.baseUrl}/items/${t.slug}`, ...(t.min_product ? { min_product: t.min_product } : {}), agents }, null, 2)}\n` });
       }
       const zip = writeZip(files);
       res.set({ 'Content-Type': 'application/zip', 'Content-Length': String(zip.length), 'Content-Disposition': `attachment; filename="store-templates-${now().slice(0, 10)}.zip"`, 'Cache-Control': 'private, no-store' });

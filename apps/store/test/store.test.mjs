@@ -155,6 +155,7 @@ test('toolkit checks: the publisher\'s signature must check out', () => {
   assert.ok(checkToolkit(jar('other', acme.privateKey), pub).results.some((r) => /signed as publisher "other"/.test(r.text)));
   assert.ok(checkToolkit(jar('acme', vendor.privateKey), pub).results.some((r) => /does not check out/.test(r.text)), 'another key');
   assert.ok(checkToolkit(jar('acme', acme.privateKey), { slug: 'acme', public_key: null }).results.some((r) => /no public key/.test(r.text)));
+  assert.ok(checkToolkit(jar('oneofficeautomation', acme.privateKey), { slug: 'oneofficeautomation', public_key: acme.pub }).results.some((r) => /reserved/.test(r.text)), 'the product name is reserved');
   assert.ok(checkToolkit(Buffer.from('nope'), pub).results.some((r) => r.level === 'error'));
 });
 
@@ -291,6 +292,9 @@ test('catalogue: folder for signing, only an unchanged vendor-signed feed is pub
   const def = JSON.parse(readZip(zip).find((e) => e.name === 'invoice-reader/template.json').read().toString());
   assert.equal(def.category, 'Finance');
   assert.equal(def.version, '1.0.0');
+  assert.equal(def.publisher, 'Acme Automation', 'the product shows the real publisher');
+  assert.equal(def.page, `${base}/items/invoice-reader`);
+  assert.equal(def.min_product, '0.2.0');
   // signed with another key, or with changed agents: refused
   const other = keyPair();
   await rv.upload('/review/catalogue', '/review/catalogue', {}, signFolder(zip, other.privateKey), 'templates.json');
