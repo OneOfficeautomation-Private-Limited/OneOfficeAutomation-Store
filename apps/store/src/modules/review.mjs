@@ -221,6 +221,7 @@ ${field('Note to the publisher (needed to refuse)', textarea('note', '', { rows:
   { label: 'State', cell: (i) => badge(i.status, i.status === 'live' ? 'ok' : 'warn') },
   { label: 'Current', cell: (i) => i.live_version ?? '—' },
   { label: 'Downloads', cell: (i) => i.downloads, num: true },
+  { label: 'Featured', cell: (i) => (i.status === 'live' ? form(ctx, `/review/items/${i.id}/feature`, button(Number(i.featured) ? 'Featured: take out' : 'Feature', { kind: 'secondary small', name: 'on', value: Number(i.featured) ? '0' : '1' }), { cls: 'inline' }) : '') },
   { label: '', cell: (i) => (i.status === 'withdrawn' ? form(ctx, `/review/items/${i.id}/restore`, button('Put back', { kind: 'secondary' }), { cls: 'inline' })
     : i.status === 'live' ? form(ctx, `/review/items/${i.id}/withdraw`, html`${input('reason', '', { required: true, max: 500, placeholder: 'Reason (shown)' })} ${button('Withdraw', { kind: 'danger' })}`, { cls: 'inline' }) : '') },
 ])}`,
@@ -237,6 +238,18 @@ ${field('Note to the publisher (needed to refuse)', textarea('note', '', { rows:
       await tellMembers(S, item.publisher_id, 'item.withdrawn', { item: item.name, slug: item.slug, note: reason });
       await ctx.audit('item.withdraw', 'item', item.id, { reason, by: 'reviewer' });
       await ctx.redirect('/review/items', `${item.name} withdrawn.${item.kind === 'template' ? ' It stays in the signed template catalogue until it is signed again.' : ''}`);
+    });
+    // featured items: only live (approved) items; reviewers and administrators (items.review)
+    r.post('/review/items/:id/feature', need('items.review'), async (req, res) => {
+      const ctx = req.ctx;
+      const item = await db.get('SELECT * FROM items WHERE id = ?', [int(req.params.id)]);
+      if (!item) return notFound(ctx);
+      const on = req.body.on === '1';
+      const back = req.get('referer')?.includes(`/items/${item.slug}`) ? `/items/${item.slug}` : '/review/items';
+      if (on && item.status !== 'live') return ctx.redirect(back, 'Only items in the store can be featured.', 'error');
+      await db.update('items', item.id, { featured: on ? 1 : 0, featured_at: on ? now() : null });
+      await ctx.audit(on ? 'item.feature' : 'item.unfeature', 'item', item.id);
+      await ctx.redirect(back, on ? `${item.name} is featured on the home page.` : `${item.name} is no longer featured.`);
     });
     r.post('/review/items/:id/restore', need('items.review'), async (req, res) => {
       const ctx = req.ctx;

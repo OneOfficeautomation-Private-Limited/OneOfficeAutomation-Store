@@ -9,15 +9,19 @@ import { render, need, str, int, notFound, forbidden } from '@ooa-portals/portal
 import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
 import { has } from '@ooa-portals/portal-core/rbac.mjs';
 import { parseMultipart, storeFiles, dropTemp, sendFile, showSize } from '@ooa-portals/portal-core/files.mjs';
-import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox } from '@ooa-portals/portal-core/ui.mjs';
+import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox, heroFull, heroSlim, searchBox, tile, icon, shot, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
+import { KINDS, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
 import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
-export const KINDS = { template: 'Template', toolkit: 'Toolkit' };
+export { KINDS };
 const PAGE = 24;
 const urlOk = (u) => !u || /^https:\/\/[^\s<>"]+$/.test(u);
 const supportOk = (s) => /^https:\/\/[^\s<>"]+$/.test(s) || /^[^\s@<>()",;:]+@[^\s@<>()",;:]+\.[^\s@<>()",;:]+$/.test(s);
-const IMAGE_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+const IMAGE_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' }; // webp: pictures added before 3 Dec 2026 still show
+const UPLOAD_TYPES = new Set(['png', 'jpg', 'jpeg']);
+export const MAX_IMAGES = 5;
+export const IMAGE_MB = 2;
 const LEVEL_KIND = { error: 'bad', warning: 'warn', info: '' };
 
 /** The highest approved version becomes the live one; the item is live when it has one (unless withdrawn). */
@@ -41,10 +45,12 @@ async function access(ctx, item) {
   return { manage, review, see: item.status === 'live' || manage || review };
 }
 
-const itemCard = (i) => html`<a class="item-card" href="/items/${i.slug}"><span class="kind">${KINDS[i.kind]}${i.category_label ? html` · ${i.category_label}` : ''}</span><strong>${i.name}</strong><span>${i.summary}</span><span class="muted small">${i.publisher_name}${i.live_version ? ` · ${i.live_version}` : ''} · ${i.downloads} download${Number(i.downloads) === 1 ? '' : 's'}</span></a>`;
-const ITEM_SELECT = `SELECT i.*, p.name AS publisher_name, p.slug AS publisher_slug, v.version AS live_version, v.min_product, li.label AS category_label
+export const ITEM_SELECT = `SELECT i.*, p.name AS publisher_name, p.slug AS publisher_slug, p.status AS publisher_status, v.version AS live_version, v.min_product, li.label AS category_label,
+  (SELECT im.id FROM item_images im WHERE im.item_id = i.id ORDER BY im.sort, im.id LIMIT 1) AS image_id
   FROM items i JOIN publishers p ON p.id = i.publisher_id LEFT JOIN item_versions v ON v.id = i.live_version_id
   LEFT JOIN list_items li ON li.list = 'store_categories' AND li.code = i.category`;
+/** The most pictures an item may have: the setting, never more than MAX_IMAGES. */
+const imageLimit = async (S) => Math.min(MAX_IMAGES, Number(await S.settings.get('store.max_images')) || MAX_IMAGES);
 
 /** How to use a downloaded file in the product, offline included. */
 function howTo(item, pub) {
@@ -78,6 +84,12 @@ export const itemsModule = {
       tbl('item_images', { id: 'id', item_id: 'ref!', file_id: 'ref!', sort: 'int!=0', caption: 'str:200' }, { indexes: [['item_id']] }),
       tbl('downloads', { id: 'id', item_id: 'ref!', version_id: 'ref!', user_id: 'ref', at: 'time!', ip: 'str:64' }, { indexes: [['item_id'], ['user_id']] }),
     ],
+  }, {
+    // featured items (3 Dec 2026): a reviewer marks a live item; the store home shows a Featured row. Existing rows: not featured.
+    id: '002',
+    sql: (d) => (d === 'mysql'
+      ? ['ALTER TABLE items ADD COLUMN featured TINYINT(1) NOT NULL DEFAULT 0, ADD COLUMN featured_at DATETIME NULL', 'CREATE INDEX ix_items_featured_status ON items (featured, status)']
+      : ['ALTER TABLE items ADD COLUMN featured INTEGER NOT NULL DEFAULT 0', 'ALTER TABLE items ADD COLUMN featured_at TEXT', 'CREATE INDEX IF NOT EXISTS ix_items_featured_status ON items (featured, status)']),
   }],
   permissions: [
     { key: 'items.download', label: 'Download templates and toolkits', group: 'Store' },
@@ -89,7 +101,7 @@ export const itemsModule = {
   ],
   settings: [
     { key: 'store.max_mb', value: 50, label: 'Largest template or toolkit file (MB)', group: 'Store', type: 'int' },
-    { key: 'store.max_images', value: 6, label: 'Screenshots per item', group: 'Store', type: 'int' },
+    { key: 'store.max_images', value: MAX_IMAGES, label: `Screenshots per item (at most ${MAX_IMAGES})`, group: 'Store', type: 'int' },
   ],
   lists: [
     {
@@ -109,7 +121,9 @@ export const itemsModule = {
     { key: 'version.submitted', label: 'Version sent for review (to reviewers)', subject: 'To review: {{item}} {{version}}', body: '{{publisher}} sent {{item}} {{version}} ({{kind}}) for review.\n\nReview it: {{site}}/review/versions/{{id}}\n' },
   ],
   menu: (ctx) => [
-    { href: '/items', label: 'Browse', order: 10 },
+    { href: '/items', label: 'Browse', public: true, order: 10 },
+    { href: '/items?kind=template', label: 'Templates', public: true, order: 11 },
+    { href: '/items?kind=toolkit', label: 'Toolkits', public: true, order: 12 },
     ...(ctx.user && (has(ctx.user, 'publishers.apply') || has(ctx.user, 'items.publish')) ? [{ href: '/publish', label: 'Publish', order: 20 }] : []),
   ],
   setupLinks: () => [{ group: 'Store', href: '/admin/lists', label: 'Categories and licences (Lists)', perm: 'admin.lists' }],
@@ -118,20 +132,31 @@ export const itemsModule = {
     const lists = async () => ({ categories: await S.lists.items('store_categories'), licences: await S.lists.items('store_licences') });
 
     // ---- home and browse ----
+    const areaCounts = async () => new Map((await db.all("SELECT category, COUNT(*) AS n FROM items WHERE status = 'live' GROUP BY category")).map((c) => [c.category, Number(c.n)]));
     r.get('/', async (req, res) => {
       const ctx = req.ctx;
       const { categories } = await lists();
-      const counts = new Map((await db.all("SELECT category, COUNT(*) AS n FROM items WHERE status = 'live' GROUP BY category")).map((c) => [c.category, Number(c.n)]));
-      const newest = await db.all(`${ITEM_SELECT} WHERE i.status = 'live' ORDER BY i.updated_at DESC LIMIT 8`);
-      const popular = await db.all(`${ITEM_SELECT} WHERE i.status = 'live' ORDER BY i.downloads DESC, i.name LIMIT 8`);
+      const counts = await areaCounts();
+      const featured = await db.all(`${ITEM_SELECT} WHERE i.status = 'live' AND i.featured = 1 ORDER BY i.featured_at DESC, i.name LIMIT 6`);
+      const newest = await db.all(`${ITEM_SELECT} WHERE i.status = 'live' ORDER BY i.updated_at DESC LIMIT 6`);
+      const total = [...counts.values()].reduce((a, b) => a + b, 0);
       render(ctx, {
         title: 'Store', wide: true,
-        body: html`<h1>Templates and toolkits</h1>
-<p class="muted">Ready-made agents and toolkits for One CommandCenter, from ONEOFFICEAUTOMATION and approved partners. Every version is checked automatically and by a reviewer before it appears here. Review and test an item before you use it in production.</p>
-<form method="get" action="/items" class="filters">${input('q', '', { placeholder: 'Search templates and toolkits' })} <button class="btn">Search</button> <a href="/items?kind=template">Templates</a> <a href="/items?kind=toolkit">Toolkits</a></form>
-<nav class="tabs" aria-label="Categories">${categories.map((c) => html`<a href="/items?category=${c.code}">${c.label} <span class="muted">${counts.get(c.code) ?? 0}</span></a>`)}</nav>
-<h2>Newest</h2>${newest.length ? html`<div class="cards">${newest.map(itemCard)}</div>` : html`<p class="muted">Nothing published yet.</p>`}
-${popular.length ? html`<h2>Most downloaded</h2><div class="cards">${popular.map(itemCard)}</div>` : ''}`,
+        hero: heroFull({
+          eyebrow: 'Templates and toolkits',
+          title: 'Start from an agent that already works',
+          lead: 'Ready-made agents and toolkits for One CommandCenter, from ONEOFFICEAUTOMATION and approved partners. Every version is checked automatically and by a reviewer before it appears here.',
+          search: { action: '/items', placeholder: 'Search templates and toolkits', label: 'Search the store', id: 'store-q' },
+          points: ['Checked by a reviewer', 'Templates in a signed catalogue', 'Installs from the file, offline too'],
+          // the template store's own picture when it is there, else the Agents page
+          media: shot(ctx, 'templates-store.png', 'The template store inside One CommandCenter, with sample data') || shot(ctx, 'agents.png', 'The Agents page of One CommandCenter, with sample data'),
+        }),
+        body: html`<section aria-labelledby="areas"><div class="section-head"><h2 id="areas">Browse by area</h2><a href="/items">All ${total} item${total === 1 ? '' : 's'} ${glyph('arrow')}</a></div>
+<div class="cols-4">${categories.map((c) => tile({ href: `/items?category=${c.code}`, icon: areaIcon(c.code), title: c.label, desc: areaDesc(c.code), extra: html`<span class="count">${counts.get(c.code) ?? 0} item${counts.get(c.code) === 1 ? '' : 's'}</span>` }))}</div></section>
+${featured.length ? html`<section class="section" aria-labelledby="featured"><div class="section-head"><h2 id="featured">Featured</h2></div>${cardGrid(featured)}</section>` : ''}
+<section class="section" aria-labelledby="newest"><div class="section-head"><h2 id="newest">Newest</h2><a href="/items?sort=new">See all ${glyph('arrow')}</a></div>
+${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The first templates arrive soon.', { ic: 'layers' })}</section>
+<section class="section"><div class="card soft row"><span class="spacer"><strong>Publish your own.</strong> ONEOFFICEAUTOMATION partners publish templates and toolkits here after a reviewer approves them.</span><a class="btn secondary" href="${ctx.user ? '/publish' : '/signin?next=%2Fpublish'}">Apply to publish</a></div></section>`,
       });
     });
 
@@ -150,17 +175,33 @@ ${popular.length ? html`<h2>Most downloaded</h2><div class="cards">${popular.map
       if (q.product && VERSION_RE.test(q.product)) rows = rows.filter((i) => !i.min_product || compareVersions(i.min_product, q.product) <= 0);
       const shown = rows.slice((page - 1) * PAGE, page * PAGE);
       const { categories } = await lists();
+      const counts = await areaCounts();
+      const pubs = await db.all("SELECT p.slug, p.name, COUNT(i.id) AS n FROM publishers p JOIN items i ON i.publisher_id = p.id AND i.status = 'live' WHERE p.status = 'approved' GROUP BY p.slug, p.name ORDER BY p.name");
+      // a link that changes one filter and keeps the others (the page goes back to 1)
+      const link = (k, v) => { const x = new URLSearchParams(Object.entries(q).filter(([key, val]) => val && key !== k)); if (v) x.set(k, v); const t = x.toString(); return `/items${t ? `?${t}` : ''}`; };
+      const opt = (k, v, label, n) => html`<li><a href="${link(k, v)}"${raw((q[k] || '') === (v || '') ? ' aria-current="page"' : '')}>${label}${n != null ? html` <span class="n">${n}</span>` : ''}</a></li>`;
+      const heading = q.category ? categories.find((c) => c.code === q.category)?.label ?? 'Browse' : KINDS[q.kind] ? `${KINDS[q.kind]}s` : 'Browse';
       render(ctx, {
-        title: 'Browse', wide: true,
-        body: html`<h1>Browse</h1>
-<form method="get" action="/items" class="filters">${input('q', q.q, { placeholder: 'Words' })}
-${select('kind', [{ value: '', label: 'Templates and toolkits' }, ...Object.entries(KINDS).map(([value, label]) => ({ value, label: `${label}s` }))], q.kind)}
-${select('category', [{ value: '', label: 'Every category' }, ...categories.map((c) => ({ value: c.code, label: c.label }))], q.category)}
-${input('product', q.product, { placeholder: 'Works with version', max: 40 })}
-${select('sort', [{ value: 'new', label: 'Newest' }, { value: 'popular', label: 'Most downloaded' }, { value: 'name', label: 'Name' }], q.sort || 'new')}
-<button class="btn">Show</button></form>
-${shown.length ? html`<div class="cards">${shown.map(itemCard)}</div>` : html`<p class="muted">Nothing found. Try fewer words or another category.</p>`}
-${pager(ctx, { page, more: rows.length > page * PAGE })}`,
+        title: heading, wide: true,
+        hero: heroSlim({
+          crumbs: [['/', 'Store'], heading], title: heading,
+          meta: searchBox({ action: '/items', value: q.q, placeholder: 'Search templates and toolkits', label: 'Search the store', id: 'browse-q', hidden: ['kind', 'category', 'publisher', 'product', 'sort'].filter((k) => q[k]).map((k) => [k, q[k]]) }),
+        }),
+        body: html`<div class="browse">
+<aside class="filter-col" aria-label="Filters">
+<form method="get" action="/items">${['q', 'kind', 'category', 'publisher', 'sort'].filter((k) => q[k]).map((k) => html`<input type="hidden" name="${k}" value="${q[k]}">`)}
+<label class="field"><span>Works with my version</span><input type="text" name="product" value="${q.product}" maxlength="40" placeholder="e.g. 0.2.0"></label>
+<button class="btn secondary">Apply</button></form>
+<h2>Type</h2><ul class="facets">${opt('kind', '', 'All types')}${Object.entries(KINDS).map(([v, l]) => opt('kind', v, `${l}s`))}</ul>
+<h2>Area</h2><ul class="facets">${opt('category', '', 'All areas')}${categories.map((c) => opt('category', c.code, c.label, counts.get(c.code) ?? 0))}</ul>
+${pubs.length ? html`<h2>Publisher</h2><ul class="facets">${opt('publisher', '', 'All publishers')}${pubs.map((p) => opt('publisher', p.slug, p.name, Number(p.n)))}</ul>` : ''}
+</aside>
+<div class="results">
+<form method="get" action="/items" class="sort-bar">${['q', 'kind', 'category', 'publisher', 'product'].filter((k) => q[k]).map((k) => html`<input type="hidden" name="${k}" value="${q[k]}">`)}
+<span class="muted">${rows.length ? `${rows.length} item${rows.length === 1 ? '' : 's'}${q.q ? ` for “${q.q}”` : ''}${rows.length > PAGE ? `, showing ${(page - 1) * PAGE + 1}–${(page - 1) * PAGE + shown.length}` : ''}` : ''}</span>
+<label class="sort"><span>Sort</span>${select('sort', [{ value: 'new', label: 'Newest' }, { value: 'popular', label: 'Most downloaded' }, { value: 'name', label: 'Name' }], q.sort || 'new')}</label><button class="btn secondary small">Sort</button></form>
+${shown.length ? cardGrid(shown) : emptyState('Nothing found. Try fewer words, another area or all types.', { ic: 'search', action: html`<a class="btn secondary" href="/items">Clear the filters</a>` })}
+${pager(ctx, { page, more: rows.length > page * PAGE })}</div></div>`,
       });
     });
 
@@ -179,38 +220,52 @@ ${pager(ctx, { page, more: rows.length > page * PAGE })}`,
       const manifest = live?.manifest ? JSON.parse(live.manifest) : null;
       const licence = await S.lists.label('store_licences', item.licence);
       const support = /^https:/.test(item.support) ? html`<a href="${item.support}" rel="noopener nofollow">${item.support}</a>` : html`<a href="mailto:${item.support}">${item.support}</a>`;
+      const area = item.category_label ?? item.category;
+      const download = live && item.status === 'live' ? `/items/${item.slug}/versions/${live.version}/download` : null;
       render(ctx, {
         title: item.name, wide: true,
-        body: html`<p class="muted"><a href="/items?kind=${item.kind}">${KINDS[item.kind]}s</a> · <a href="/items?category=${item.category}">${item.category_label ?? item.category}</a></p>
-<h1>${item.name}</h1>
-<p>${item.summary}</p>
-<p class="muted">By <a href="/publishers/${pub.slug}">${pub.name}</a>${live ? html` · version ${live.version}` : ''} · ${item.downloads} download${Number(item.downloads) === 1 ? '' : 's'}${item.status !== 'live' ? html` · ${badge(item.status, 'warn')}` : ''}${can.manage ? html` · <a href="/items/${item.slug}/edit">Manage</a>` : ''}</p>
-${item.status === 'withdrawn' && item.withdrawn_reason ? html`<p class="flash warn">Withdrawn: ${item.withdrawn_reason}</p>` : ''}
-<div class="item-layout"><div>
-${images.length ? html`<div class="shots">${images.map((im) => html`<figure><img src="/items/${item.slug}/images/${im.id}" alt="${im.caption || item.name}" loading="lazy">${im.caption ? html`<figcaption class="muted">${im.caption}</figcaption>` : ''}</figure>`)}</div>` : ''}
-${item.description ? html`<section>${textBlock(item.description)}</section>` : ''}
-<section class="card"><h2>How to use it</h2>${howTo(item, pub)}<p class="muted small">Items come from their publishers. Check what an item does and test it before you use it in production.</p></section>
-<section><h2>Versions</h2>${table(versions, [
+        hero: heroSlim({
+          crumbs: [['/', 'Store'], [`/items?kind=${item.kind}`, `${KINDS[item.kind]}s`], [`/items?category=${item.category}`, area], item.name],
+          title: item.name, lead: item.summary,
+          meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? verified() : ''}
+<span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>
+${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${item.status !== 'live' ? badge(item.status, 'warn') : ''}`,
+          actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
+        }),
+        body: html`${item.status === 'withdrawn' && item.withdrawn_reason ? html`<div class="notice warn">Withdrawn: ${item.withdrawn_reason}</div>` : ''}
+<div class="split"><div class="main">
+${images.length ? html`<div class="gallery">${images.map((im) => html`<figure><a href="/items/${item.slug}/images/${im.id}"><img src="/items/${item.slug}/images/${im.id}" alt="${im.caption || `${item.name}, picture`}" loading="lazy"></a>${im.caption ? html`<figcaption>${im.caption}</figcaption>` : ''}</figure>`)}</div>`
+    : html`<div class="item-visual">${icon(areaIcon(item.category), { cls: 'big' })}<span>${KINDS[item.kind]} · ${area}</span></div>`}
+<nav class="tabs" aria-label="On this page"><a href="#overview">Overview</a><a href="#whats-new">What's new</a><a href="#details">Details</a></nav>
+<section id="overview" aria-labelledby="h-overview"><h2 id="h-overview">Overview</h2>${item.description ? html`<div class="prose">${textBlock(item.description)}</div>` : html`<p>${item.summary}</p>`}
+<div class="card soft"><h3>How to use it</h3>${howTo(item, pub)}<p class="muted small">Items come from their publishers. Check what an item does and test it before you use it in production.</p></div></section>
+<section id="whats-new" class="section" aria-labelledby="h-new"><h2 id="h-new">What's new</h2>${table(versions, [
   { label: 'Version', cell: (v) => html`${v.version}${v.id === item.live_version_id ? html` ${badge('Current', 'ok')}` : ''}${v.status !== 'approved' ? html` ${badge(v.status, 'warn')}` : ''}` },
   { label: 'Works with', cell: (v) => (v.min_product ? `${v.min_product} or later` : 'Any version') },
   { label: 'Approved', cell: (v) => when(ctx, v.decided_at) },
-  { label: 'What changed', cell: (v) => html`<span class="muted">${v.notes ?? ''}</span>` },
+  { label: 'What changed', cell: (v) => v.notes ?? '' },
   { label: '', cell: (v) => (v.status === 'approved' && item.status === 'live' ? html`<a href="/items/${item.slug}/versions/${v.version}/download">Download</a>` : '') },
 ], { empty: 'No approved version yet.' })}</section>
-</div>
-<aside class="side">
-<section class="card">${live && item.status === 'live' ? html`<p><a class="btn" href="/items/${item.slug}/versions/${live.version}/download">Download ${live.version}</a></p>
-<p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · SHA-256 <span class="mono">${live.sha256.slice(0, 16)}…</span></p>` : html`<p class="muted">No version to download.</p>`}
-<dl class="kv"><dt>Publisher</dt><dd><a href="/publishers/${pub.slug}">${pub.name}</a></dd>
-${item.kind === 'toolkit' && item.toolkit_id ? html`<dt>Toolkit id</dt><dd class="mono">${item.toolkit_id}</dd>` : ''}
+<section id="details" class="section" aria-labelledby="h-details"><h2 id="h-details">Details</h2><div class="card"><dl class="kv">
+${live ? html`<dt>File size</dt><dd>${showSize(Number(live.size))}</dd><dt>SHA-256</dt><dd class="mono small">${live.sha256}</dd>` : ''}
+<dt>Updated</dt><dd>${when(ctx, item.updated_at)}</dd>
 <dt>Works with</dt><dd>${live?.min_product ? `${live.min_product} or later` : 'Any version'}</dd>
-<dt>Licence</dt><dd>${licence}${item.licence_text ? html`<br><span class="muted small">${item.licence_text}</span>` : ''}</dd>
+<dt>Licence</dt><dd>${licence}${item.licence_text ? html`<div class="pre small">${item.licence_text}</div>` : ''}</dd>
+${item.kind === 'toolkit' && item.toolkit_id ? html`<dt>Toolkit id</dt><dd class="mono">${item.toolkit_id}</dd>` : ''}
+${manifest?.agents ? html`<dt>Agents</dt><dd>${manifest.agents.length}</dd>` : ''}
+${manifest?.toolkits?.length ? html`<dt>Needs toolkits</dt><dd class="mono small">${manifest.toolkits.join(', ')}</dd>` : ''}
+${item.tags ? html`<dt>Tags</dt><dd>${item.tags}</dd>` : ''}
 <dt>Support</dt><dd>${support}</dd>
 ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener nofollow">${item.homepage}</a></dd>` : ''}
-${manifest?.toolkits?.length ? html`<dt>Needs toolkits</dt><dd class="mono small">${manifest.toolkits.join(', ')}</dd>` : ''}
-${manifest?.agents ? html`<dt>Agents</dt><dd>${manifest.agents.length}</dd>` : ''}
-${item.tags ? html`<dt>Tags</dt><dd>${item.tags}</dd>` : ''}</dl>
+</dl></div></section>
+</div>
+<aside class="side">
+<section class="card">${download ? html`<p><a class="btn big block" href="${download}">Download ${live.version}</a></p>
+<p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">No version to download.</p>`}
+<dl class="kv"><dt>Publisher</dt><dd><a href="/publishers/${pub.slug}">${pub.name}</a></dd><dt>Version</dt><dd>${live?.version ?? '—'}</dd><dt>Support</dt><dd>${support}</dd></dl>
 ${ctx.user && item.status === 'live' ? html`<p class="small"><a href="/items/${item.slug}/report">Report this item</a></p>` : ''}</section>
+<section class="card"><h2>${pub.name}</h2>${pub.status === 'approved' ? html`<p>${verified()}</p>` : ''}${pub.about ? html`<p class="muted small">${pub.about.slice(0, 220)}${pub.about.length > 220 ? '…' : ''}</p>` : ''}<p><a href="/publishers/${pub.slug}">All items of this publisher ${glyph('arrow')}</a></p></section>
+${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Featured</h2><p class="muted small">${Number(item.featured) ? 'Shown in the Featured row of the store home.' : 'Not in the Featured row.'}</p>${form(ctx, `/review/items/${item.id}/feature`, button(Number(item.featured) ? 'Take out of Featured' : 'Feature on the home page', { kind: 'secondary', name: 'on', value: Number(item.featured) ? '0' : '1' }))}</section>` : ''}
 </aside></div>`,
       });
     });
@@ -356,6 +411,7 @@ ${field('More information', input('homepage', it.homepage, { max: 300, placehold
       const versions = (await db.all('SELECT * FROM item_versions WHERE item_id = ?', [item.id])).sort((a, b) => compareVersions(b.version, a.version));
       const images = await db.all('SELECT * FROM item_images WHERE item_id = ? ORDER BY sort, id', [item.id]);
       const maxMb = Number(await S.settings.get('store.max_mb')) || 50;
+      const maxImages = await imageLimit(S);
       const keyMissing = item.kind === 'toolkit' && !p.public_key;
       render(ctx, {
         title: `Manage ${item.name}`, wide: true,
@@ -380,8 +436,8 @@ ${field(item.kind === 'toolkit' ? 'Signed toolkit jar' : 'Agent bundle (.json fr
 <p>${button('Upload and check')}</p>`, { multipart: true }) : ''}</section>
 <section class="card"><h2>Listing</h2>${await listingForm(ctx, `/items/${item.slug}/edit`, item, p)}</section>
 <section class="card"><h2>Screenshots</h2>
-${images.length ? html`<div class="shots small-shots">${images.map((im) => html`<figure><img src="/items/${item.slug}/images/${im.id}" alt="${im.caption || ''}">${im.caption ? html`<figcaption class="muted">${im.caption}</figcaption>` : ''}${form(ctx, `/items/${item.slug}/images/${im.id}/delete`, button('Remove', { kind: 'secondary' }))}</figure>`)}</div>` : html`<p class="muted">None yet.</p>`}
-${form(ctx, `/items/${item.slug}/images`, html`<div class="row">${field('Picture (PNG, JPEG or WebP, up to 2 MB)', html`<input type="file" name="file" required accept=".png,.jpg,.jpeg,.webp">`)} ${field('Caption', input('caption', '', { max: 200 }))}</div><p>${button('Add', { kind: 'secondary' })}</p>`, { multipart: true })}
+${images.length ? html`<div class="gallery small">${images.map((im) => html`<figure><img src="/items/${item.slug}/images/${im.id}" alt="${im.caption || ''}">${im.caption ? html`<figcaption>${im.caption}</figcaption>` : ''}${form(ctx, `/items/${item.slug}/images/${im.id}/delete`, button('Remove', { kind: 'secondary small' }))}</figure>`)}</div>` : html`<p class="muted">None yet. Without pictures, the item page shows the icon of its area.</p>`}
+${images.length < maxImages ? form(ctx, `/items/${item.slug}/images`, html`<div class="form-grid">${field(`Picture: PNG or JPEG, up to ${IMAGE_MB} MB (${images.length} of ${maxImages})`, html`<input type="file" name="file" required accept=".png,.jpg,.jpeg,image/png,image/jpeg">`)} ${field('Caption', input('caption', '', { max: 200 }))}</div><p>${button('Add', { kind: 'secondary' })}</p>`, { multipart: true }) : html`<p class="muted">${maxImages} pictures, the most an item may have: remove one to add another.</p>`}
 <p class="muted small">Pictures with sample data only: no customer names, addresses or credentials.</p></section>
 ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${form(ctx, `/items/${item.slug}/withdraw`, html`<p class="muted">Takes the item out of the store at once. Files already downloaded stay with their users.</p>${field('Reason (shown on the item page)', input('reason', '', { required: true, max: 500 }))}<p>${button('Withdraw', { kind: 'danger' })}</p>`)}</section>` : ''}`,
       });
@@ -471,18 +527,17 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (miss) return notFound(ctx);
       if (deny) return forbidden(ctx);
       const back = `/items/${item.slug}/edit`;
-      const parsed = await parseMultipart(req, { tmpDir: path.join(S.config.dataDir, 'tmp'), maxBytes: 2 * 1048576, maxFiles: 1, allowed: new Set(Object.keys(IMAGE_TYPES)) });
+      const parsed = await parseMultipart(req, { tmpDir: path.join(S.config.dataDir, 'tmp'), maxBytes: IMAGE_MB * 1048576, maxFiles: 1, allowed: UPLOAD_TYPES });
       if (!ctx.checkCsrf(parsed.fields._csrf)) { await dropTemp(parsed.files); return ctx.redirect(back, 'The form was too old. Open the page again.', 'error'); }
       const f = parsed.files[0];
       if (!f) return ctx.redirect(back, parsed.problems.join(' ') || 'Choose a picture.', 'error');
       const have = await db.get('SELECT COUNT(*) AS n FROM item_images WHERE item_id = ?', [item.id]);
-      if (Number(have.n) >= (Number(await S.settings.get('store.max_images')) || 6)) { await dropTemp(parsed.files); return ctx.redirect(back, 'This item has as many pictures as allowed. Remove one first.', 'error'); }
+      if (Number(have.n) >= await imageLimit(S)) { await dropTemp(parsed.files); return ctx.redirect(back, 'This item has as many pictures as allowed. Remove one first.', 'error'); }
       // the type comes from the file's first bytes, not from its name
       const head = (await readFile(f.tmp)).subarray(0, 12);
       const type = head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) ? 'image/png'
-        : head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff ? 'image/jpeg'
-          : head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp' : null;
-      if (!type) { await dropTemp(parsed.files); return ctx.redirect(back, 'That is not a PNG, JPEG or WebP picture.', 'error'); }
+        : head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff ? 'image/jpeg' : null;
+      if (!type) { await dropTemp(parsed.files); return ctx.redirect(back, 'That is not a PNG or JPEG picture.', 'error'); }
       const { kept, problems } = await storeFiles(S, [{ ...f, mime: type }], ctx.user.id);
       if (!kept.length) return ctx.redirect(back, problems.join(' '), 'error');
       await db.insert('item_images', { item_id: item.id, file_id: kept[0].id, sort: Number(have.n) * 10, caption: str(parsed.fields.caption, 200) || null });

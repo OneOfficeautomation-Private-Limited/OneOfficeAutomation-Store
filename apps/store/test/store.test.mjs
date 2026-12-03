@@ -381,3 +381,81 @@ test('people: an administrator makes a reviewer and switches an account off; not
   const plain = await signedIn('m@acme.test');
   assert.equal((await plain.go('/admin/people')).status, 403);
 });
+
+// ---------- the store's pages (look A) ----------
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 1)]);
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 2)]);
+
+test('item page without pictures shows the area icon; publisher page lists the items with a verified badge', async () => {
+  const page = await (await fetch(`${base}/items/invoice-reader`)).text();
+  assert.match(page, /class="hero slim"/);
+  assert.match(page, /class="item-visual"/, 'the area icon, never a made-up picture');
+  assert.doesNotMatch(page, /\/images\/\d+/);
+  assert.match(page, /What's new/);
+  assert.match(page, /SHA-256/);
+  assert.match(page, /Verified publisher/);
+  assert.doesNotMatch(page, /style=/, 'no inline styles (the CSP refuses them)');
+  const pub = await fetch(`${base}/publishers/acme`);
+  assert.equal(pub.status, 200);
+  const ph = await pub.text();
+  assert.match(ph, /Acme Automation/);
+  assert.match(ph, /Verified publisher/);
+  assert.match(ph, /href="https:\/\/acme\.test"/);
+  assert.match(ph, /href="\/items\/invoice-reader"/);
+  assert.equal((await fetch(`${base}/publishers/other`)).status, 404, 'a refused publisher has no public page');
+  // item cards link to the publisher page
+  assert.match(await (await fetch(`${base}/items`)).text(), /href="\/publishers\/acme"/);
+});
+
+test('featured: only reviewers and administrators set it; the home page shows the row only when there is one', async () => {
+  const item = await db.get("SELECT * FROM items WHERE slug = 'invoice-reader'");
+  assert.doesNotMatch(await (await fetch(`${base}/`)).text(), /id="featured"/, 'no row without featured items');
+  const m = await signedIn('m@acme.test');
+  assert.equal((await m.post(`/review/items/${item.id}/feature`, { on: '1' }, '/items/invoice-reader')).status, 403, 'the publisher cannot');
+  assert.equal(Number((await db.get('SELECT featured FROM items WHERE id = ?', [item.id])).featured), 0);
+  const rv = await signedIn('rev@x.test');
+  assert.match(await (await rv.go('/items/invoice-reader')).text(), /Feature on the home page/);
+  assert.equal((await rv.post(`/review/items/${item.id}/feature`, { on: '1' }, '/review/items')).status, 303);
+  assert.equal(Number((await db.get('SELECT featured FROM items WHERE id = ?', [item.id])).featured), 1);
+  const home = await (await fetch(`${base}/`)).text();
+  assert.match(home, /id="featured"/);
+  assert.match(home, /Start from an agent that already works/);
+  assert.match(home, /Browse by area/);
+  const a = await signedIn('admin@x.test');
+  await a.post(`/review/items/${item.id}/feature`, { on: '0' }, '/review/items');
+  assert.equal(Number((await db.get('SELECT featured FROM items WHERE id = ?', [item.id])).featured), 0);
+  // a draft or withdrawn item cannot be featured
+  const draft = await db.get("SELECT * FROM items WHERE status <> 'live' LIMIT 1");
+  if (draft) {
+    await rv.post(`/review/items/${draft.id}/feature`, { on: '1' }, '/review/items');
+    assert.equal(Number((await db.get('SELECT featured FROM items WHERE id = ?', [draft.id])).featured), 0);
+  }
+});
+
+test('screenshots: PNG and JPEG only, checked by their first bytes, at most 5 and 2 MB each', async () => {
+  const m = await signedIn('m@acme.test');
+  const item = await db.get("SELECT * FROM items WHERE slug = 'invoice-reader'");
+  const count = async () => Number((await db.get('SELECT COUNT(*) AS n FROM item_images WHERE item_id = ?', [item.id])).n);
+  const up = (buf, name) => m.upload('/items/invoice-reader/images', '/items/invoice-reader/edit', { caption: 'Shot' }, buf, name);
+  await up(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), 'fake.png');
+  assert.equal(await count(), 0, 'a file named .png that is not a PNG is refused');
+  await up(Buffer.concat([Buffer.from('RIFF0000WEBP'), Buffer.alloc(32)]), 'x.webp');
+  assert.equal(await count(), 0, 'WebP is not taken any more');
+  await up(Buffer.concat([PNG, Buffer.alloc(2 * 1048576 + 10)]), 'big.png');
+  assert.equal(await count(), 0, 'larger than 2 MB');
+  await up(PNG, 'one.png');
+  await up(JPEG, 'two.jpg');
+  assert.equal(await count(), 2);
+  const im = await db.get('SELECT * FROM item_images WHERE item_id = ? ORDER BY id LIMIT 1', [item.id]);
+  const got = await fetch(`${base}/items/invoice-reader/images/${im.id}`);
+  assert.equal(got.headers.get('content-type'), 'image/png');
+  assert.equal(got.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(got.headers.get('content-security-policy'), /sandbox/);
+  for (let n = 0; n < 5; n++) await up(PNG, `more${n}.png`);
+  assert.equal(await count(), 5, 'at most 5');
+  const page = await (await fetch(`${base}/items/invoice-reader`)).text();
+  assert.match(page, /class="gallery"/);
+  assert.doesNotMatch(page, /class="item-visual"/);
+  assert.match(await (await fetch(`${base}/items`)).text(), /\/items\/invoice-reader\/images\/\d+/, 'the card shows the first picture');
+  assert.equal((await fetch(`${base}/items/invoice-reader/images/999999`)).status, 404);
+});

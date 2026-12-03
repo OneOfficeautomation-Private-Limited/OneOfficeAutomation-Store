@@ -6,7 +6,8 @@ import { render, need, str, int, notFound, forbidden } from '@ooa-portals/portal
 import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
 import { has } from '@ooa-portals/portal-core/rbac.mjs';
 import { validEmail } from '@ooa-portals/portal-core/mail.mjs';
-import { form, input, button, textarea, table, when, badge } from '@ooa-portals/portal-core/ui.mjs';
+import { form, input, button, textarea, table, when, badge, heroSlim, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
+import { cardGrid, verified } from '../lib/cards.mjs';
 import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
 import { publicKeyOf, keyFingerprint } from '../lib/checks.mjs';
 
@@ -82,16 +83,29 @@ export const publishersModule = {
       const ctx = req.ctx;
       const p = await db.get('SELECT * FROM publishers WHERE slug = ?', [str(req.params.slug, 60)]);
       if (!p || (p.status !== 'approved' && !(await canPublishFor(ctx, p.id)) && !has(ctx.user, 'publishers.review'))) return notFound(ctx);
-      const items = await db.all("SELECT * FROM items WHERE publisher_id = ? AND status = 'live' ORDER BY name", [p.id]);
+      // the same columns as the store's item lists (items.mjs ITEM_SELECT), read here to keep the modules apart
+      const items = await db.all(`SELECT i.*, ? AS publisher_name, ? AS publisher_slug, v.version AS live_version, v.min_product, li.label AS category_label,
+        (SELECT im.id FROM item_images im WHERE im.item_id = i.id ORDER BY im.sort, im.id LIMIT 1) AS image_id
+        FROM items i LEFT JOIN item_versions v ON v.id = i.live_version_id LEFT JOIN list_items li ON li.list = 'store_categories' AND li.code = i.category
+        WHERE i.publisher_id = ? AND i.status = 'live' ORDER BY i.featured DESC, i.name`, [p.name, p.slug, p.id]);
       const mine = await canPublishFor(ctx, p.id);
       render(ctx, {
-        title: p.name,
-        body: html`<h1>${p.name}</h1>
-<p class="muted">Publisher <span class="mono">${p.slug}</span>${p.website ? html` · <a href="${p.website}" rel="noopener nofollow">${p.website}</a>` : ''}${p.status !== 'approved' ? html` · ${badge(p.status, 'warn')}` : ''}${mine ? html` · <a href="/publishers/${p.slug}/manage">Manage</a>` : ''}</p>
-${p.about ? html`<p>${textBlock(p.about)}</p>` : ''}
-${p.public_key ? html`<section class="card"><h2>Toolkit signing key</h2><p>Toolkits from this publisher are signed with this key. To install them, an administrator adds it once under <strong>Toolkits &gt; Publishers</strong> in One CommandCenter.</p>
-<p class="mono small">${p.public_key}</p><p>Fingerprint <span class="mono">${keyFingerprint(p.public_key)}</span> · <a href="/publishers/${p.slug}/key.pub">Download ${p.slug}.pub</a></p></section>` : ''}
-<h2>Items</h2>${items.length ? html`<div class="cards">${items.map((i) => html`<a class="item-card" href="/items/${i.slug}"><strong>${i.name}</strong><span class="muted">${i.summary}</span></a>`)}</div>` : html`<p class="muted">Nothing published yet.</p>`}`,
+        title: p.name, wide: true,
+        hero: heroSlim({
+          crumbs: [['/', 'Store'], ['/items', 'Browse'], p.name], title: p.name,
+          meta: html`${p.status === 'approved' ? verified() : badge(p.status, 'warn')}<span class="mono">${p.slug}</span>
+${p.website ? html`<a href="${p.website}" rel="noopener nofollow ugc">${p.website.replace(/^https:\/\//, '').replace(/\/$/, '')} ${glyph('external')}</a>` : ''}<span>${items.length} item${items.length === 1 ? '' : 's'}</span>`,
+          actions: mine ? html`<a class="btn on-navy" href="/publishers/${p.slug}/manage">Manage</a>` : '',
+        }),
+        body: html`<div class="split"><div class="main">
+${p.about ? html`<section aria-labelledby="about"><h2 id="about">About</h2><div class="prose">${textBlock(p.about)}</div></section>` : ''}
+<section class="${p.about ? 'section' : ''}" aria-labelledby="items"><h2 id="items">Items</h2>${items.length ? cardGrid(items) : emptyState('Nothing published yet.', { ic: 'layers' })}</section>
+</div><aside class="side">
+<section class="card"><h2>Publisher</h2><dl class="kv"><dt>Id</dt><dd class="mono">${p.slug}</dd>${p.website ? html`<dt>Website</dt><dd><a href="${p.website}" rel="noopener nofollow ugc">${p.website}</a></dd>` : ''}
+<dt>Status</dt><dd>${p.status === 'approved' ? 'Approved by a store reviewer' : p.status}</dd></dl></section>
+${p.public_key ? html`<section class="card"><h2>Toolkit signing key</h2><p class="small">Toolkits from this publisher are signed with this key. To install them, an administrator adds it once under <strong>Toolkits &gt; Publishers</strong> in One CommandCenter.</p>
+<p class="mono small">${p.public_key}</p><p class="small">Fingerprint <span class="mono">${keyFingerprint(p.public_key)}</span></p><p><a class="btn secondary small" href="/publishers/${p.slug}/key.pub">Download ${p.slug}.pub</a></p></section>` : ''}
+</aside></div>`,
       });
     });
     r.get('/publishers/:slug/key.pub', async (req, res) => {

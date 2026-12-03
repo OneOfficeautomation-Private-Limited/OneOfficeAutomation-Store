@@ -13,7 +13,16 @@ export function configFromEnv(env = process.env) {
   if (env.GOOGLE_CLIENT_ID) oauth.google = { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET };
   if (env.GITHUB_CLIENT_ID) oauth.github = { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET };
   return {
-    site: { id: 'store', name: 'ONEOFFICEAUTOMATION store', cookie: 'ooa_store', css: 'store.css', audiences: [['staff', 'Staff'], ['member', 'Members']] },
+    site: {
+      id: 'store', name: 'ONEOFFICEAUTOMATION store', label: 'Store', cookie: 'ooa_store', css: 'store.css', audiences: [['staff', 'Staff'], ['member', 'Members']],
+      // the few words beside the sign-in form
+      pitch: {
+        title: 'Templates and toolkits for One CommandCenter',
+        text: 'A free account lets you download items, report a problem with one, and apply to publish your own.',
+        points: ['Every version checked automatically and by a reviewer', 'Templates in a signed catalogue', 'Works offline: install from the downloaded file'],
+        shot: 'agents.png', alt: 'The Agents page of One CommandCenter, with sample data',
+      },
+    },
     publicDir: path.join(here, '../public'),
     port: Number(env.STORE_PORT ?? 3102),
     host: env.STORE_HOST ?? '127.0.0.1',
