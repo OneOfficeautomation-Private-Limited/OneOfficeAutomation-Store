@@ -8,7 +8,7 @@ name: Deploy store
 on:
   push:
     branches: [main]
-    paths: [apps/store/**, packages/portal-core/**, packages/brand/**, package-lock.json, deploy/pack-node.sh, .github/workflows/deploy-store.yml]
+    paths: [apps/store/**, packages/portal-core/**, packages/brand/**, package-lock.json, deploy/pack-node.sh, deploy/vps/gate/**, .github/workflows/deploy-store.yml]
   workflow_dispatch:
     inputs:
       action:
@@ -74,6 +74,13 @@ jobs:
         run: |
           scp -i ~/.ssh/id_deploy -P "$PORT" -o BatchMode=yes release.tgz "$USER@$HOST:/srv/portals/store/incoming/$RELEASE.tgz"
           ssh -i ~/.ssh/id_deploy -p "$PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes "$USER@$HOST" "/srv/portals/bin/deploy-node.sh store $RELEASE"
+      - name: Sign-in gate files
+        env:
+          HOST: ${{ secrets.VPS_HOST }}
+          USER: ${{ secrets.VPS_USER }}
+          PORT: ${{ secrets.VPS_PORT || '22' }}
+          GATE_HTPASSWD: ${{ secrets.PORTAL_GATE_HTPASSWD }}
+        run: bash deploy/vps/gate/sync-gate.sh
 
   rollback:
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'rollback'
