@@ -1,6 +1,7 @@
 // Settings from the environment (on the server: /srv/portals/store/shared/store.env, read with node --env-file).
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ssoConfigFromEnv } from '@ooa-portals/portal-core/modules/sso.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** ONEOFFICEAUTOMATION's public key (the product's License.VENDOR_PUBLIC_KEY): signed template catalogues must check out with it. */
@@ -36,6 +37,8 @@ export function configFromEnv(env = process.env) {
     mailFrom: env.MAIL_FROM ?? 'ONEOFFICEAUTOMATION store <store@oneofficeautomation.com>',
     setupToken: env.STORE_SETUP_TOKEN && env.STORE_SETUP_TOKEN.length >= 24 ? env.STORE_SETUP_TOKEN : null,
     oauth,
+    // single sign-on with oneofficeautomation.com (SSO=on and the SSO_* values; see packages/portal-core/docs/SSO.md)
+    sso: ssoConfigFromEnv(env, 'store'),
     vendorPublicKey: env.VENDOR_PUBLIC_KEY || VENDOR_PUBLIC_KEY,
   };
 }
