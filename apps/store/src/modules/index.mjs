@@ -6,8 +6,9 @@ import { reviewModule } from './review.mjs';
 import { peopleModule } from './people.mjs';
 import { adminModule } from '@ooa-portals/portal-core/modules/admin.mjs';
 import { createSsoModule } from '@ooa-portals/portal-core/modules/sso.mjs';
+import { accessModule } from '@ooa-portals/portal-core/modules/access.mjs';
 
 // Single sign-on first: when it is on, its routes answer /signin and the password pages before accounts does.
 const ssoModule = createSsoModule({ status: 'active', audience: 'member', roles: ['member'] });
 
-export const modules = [ssoModule, accountsModule, peopleModule, publishersModule, itemsModule, reviewModule, adminModule];
+export const modules = [ssoModule, accountsModule, peopleModule, publishersModule, itemsModule, reviewModule, adminModule, accessModule];

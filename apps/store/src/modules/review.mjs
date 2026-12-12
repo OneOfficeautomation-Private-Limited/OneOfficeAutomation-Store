@@ -5,7 +5,9 @@
 // checks against the approved versions before serving it at /catalogue/templates.json.
 import path from 'node:path';
 import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
-import { html, field, select, textBlock } from '@ooa-portals/portal-core/html.mjs';
+import { html, field, select, textBlock, esc, raw } from '@ooa-portals/portal-core/html.mjs';
+import { listState, applyList, hrefWith, renderListPage } from '@ooa-portals/portal-frame/kit.mjs';
+import { frameWords } from '@ooa-portals/portal-core/frame.mjs';
 import { render, need, str, int, notFound, ids } from '@ooa-portals/portal-core/app.mjs';
 import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
 import { has } from '@ooa-portals/portal-core/rbac.mjs';
@@ -82,7 +84,7 @@ export const reviewModule = {
     { key: 'item.withdrawn', label: 'Item withdrawn by a reviewer (to the publisher)', subject: 'Withdrawn: {{item}}', body: 'A reviewer took {{item}} out of the store.\n\nReason: {{note}}\n\n{{site}}/items/{{slug}}/edit\n' },
     { key: 'report.new', label: 'Item reported (to reviewers)', subject: 'Reported: {{item}}', body: 'Someone reported {{item}}: {{reason}}.\n\n{{details}}\n\n{{site}}/review/reports\n' },
   ],
-  menu: (ctx) => (has(ctx.user, 'items.review') || has(ctx.user, 'publishers.review') ? [{ href: '/review', label: 'Review', group: 'Admin', order: 30 }] : []),
+  menu: (ctx) => (has(ctx.user, 'items.review') || has(ctx.user, 'publishers.review') ? [{ href: '/review', label: 'Review', group: 'Admin', order: 30, icon: 'check2' }] : []),
   setupLinks: () => [
     { group: 'Store', href: '/review/catalogue', label: 'Signed template catalogue', perm: 'catalogue.manage' },
     { group: 'Store', href: '/admin/lists', label: 'Review checklist and report reasons (Lists)', perm: 'admin.lists' },
@@ -121,30 +123,63 @@ ${field('Details', textarea('details', '', { rows: 6, max: 4000 }), 'What you sa
       await ctx.redirect(`/items/${item.slug}`, 'Thank you. A reviewer will look at it.');
     });
 
-    // ---- the queue ----
+    // ---- the queue (page kit, look A): versions and publishers waiting, in one list; the other review lists on the left ----
     r.get('/review', need(), async (req, res) => {
       const ctx = req.ctx;
-      const versions = has(ctx.user, 'items.review') ? await db.all(`SELECT v.*, i.name AS item_name, i.slug, i.kind, p.name AS publisher_name FROM item_versions v
+      const canItems = has(ctx.user, 'items.review');
+      const canPubs = has(ctx.user, 'publishers.review');
+      if (!canItems && !canPubs) return render(ctx, { status: 403, title: 'Not allowed', body: html`<h1>Not allowed</h1>` });
+      const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
+      const versions = canItems ? await db.all(`SELECT v.*, i.name AS item_name, i.slug, i.kind, p.name AS publisher_name FROM item_versions v
         JOIN items i ON i.id = v.item_id JOIN publishers p ON p.id = i.publisher_id WHERE v.status = 'in_review' ORDER BY v.submitted_at`) : [];
-      const pubs = has(ctx.user, 'publishers.review') ? await db.all("SELECT * FROM publishers WHERE status = 'pending' ORDER BY created_at") : [];
-      const reports = has(ctx.user, 'items.review') ? await db.get("SELECT COUNT(*) AS n FROM item_reports WHERE status = 'open'") : { n: 0 };
-      if (!has(ctx.user, 'items.review') && !has(ctx.user, 'publishers.review')) return render(ctx, { status: 403, title: 'Not allowed', body: html`<h1>Not allowed</h1>` });
-      render(ctx, {
-        title: 'Review', wide: true,
-        body: html`<h1>Review</h1>
-${has(ctx.user, 'items.review') ? html`<h2>Versions waiting (${versions.length})</h2>${table(versions, [
-  { label: 'Item', cell: (v) => html`<a href="/review/versions/${v.id}">${v.item_name} ${v.version}</a>` },
-  { label: 'Kind', cell: (v) => KINDS[v.kind] },
-  { label: 'Publisher', cell: (v) => v.publisher_name },
-  { label: 'Checks', cell: (v) => { const c = checkResults(v.checks); const w = c.filter((x) => x.level === 'warning').length; return w ? badge(`${w} to look at`, 'warn') : badge('Passed', 'ok'); } },
-  { label: 'Sent', cell: (v) => when(ctx, v.submitted_at) },
-], { empty: 'Nothing waiting.' })}
-<p><a href="/review/reports">Reports</a> ${Number(reports.n) ? badge(`${reports.n} open`, 'warn') : ''} · <a href="/review/items">All items</a>${has(ctx.user, 'catalogue.manage') ? html` · <a href="/review/catalogue">Signed template catalogue</a>` : ''}</p>` : ''}
-${has(ctx.user, 'publishers.review') ? html`<h2>Publishers waiting (${pubs.length})</h2>${table(pubs, [
-  { label: 'Publisher', cell: (p) => html`<a href="/review/publishers/${p.id}">${p.name}</a> <span class="muted mono">${p.slug}</span>` },
-  { label: 'Applied', cell: (p) => when(ctx, p.created_at) },
-], { empty: 'Nothing waiting.' })}<p><a href="/review/publishers">All publishers</a></p>` : ''}`,
+      const pubs = canPubs ? await db.all("SELECT * FROM publishers WHERE status = 'pending' ORDER BY created_at") : [];
+      const reports = canItems ? Number((await db.get("SELECT COUNT(*) AS n FROM item_reports WHERE status = 'open'"))?.n ?? 0) : 0;
+      const rows = [
+        ...versions.map((v) => ({ id: v.id, what: 'version', label: `${v.item_name} ${v.version}`, href: `/review/versions/${v.id}`, kind: v.kind, publisher: v.publisher_name, checks: v.checks, at: v.submitted_at })),
+        ...pubs.map((p) => ({ id: p.id, what: 'publisher', label: p.name, slug: p.slug, href: `/review/publishers/${p.id}`, kind: '', publisher: p.name, at: p.created_at })),
+      ];
+      const WHAT = { version: 'New version', publisher: 'Publisher application' };
+      const filters = [
+        { name: 'what', label: 'Waiting', options: [...(canItems ? [{ value: 'version', label: 'New versions' }] : []), ...(canPubs ? [{ value: 'publisher', label: 'Publisher applications' }] : [])] },
+        ...(canItems ? [{ name: 'kind', label: 'Type', options: Object.entries(KINDS).map(([value, label]) => ({ value, label })) }] : []),
+        { name: 'publisher', label: 'Publisher', options: [...new Set(rows.map((x) => x.publisher))].sort().map((v) => ({ value: v, label: v })) },
+      ];
+      const sorts = { oldest: (a, b) => String(a.at ?? '').localeCompare(String(b.at ?? '')), newest: (a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')) };
+      const sort = { name: 'sort', label: 'Sort', options: [{ value: 'oldest', label: 'Waiting longest first' }, { value: 'newest', label: 'Newest first' }] };
+      const state = listState(query, { filters, sort });
+      const result = applyList(rows, state, { searchIn: ['label', 'publisher', 'slug'], filters, sorts });
+      const groups = [
+        { label: 'Waiting', open: true, items: [
+          ...(canItems ? [{ label: 'New versions', count: versions.length, href: hrefWith('/review', query, { what: state.filters.what === 'version' ? null : 'version' }), current: state.filters.what === 'version' }] : []),
+          ...(canPubs ? [{ label: 'Publisher applications', count: pubs.length, href: hrefWith('/review', query, { what: state.filters.what === 'publisher' ? null : 'publisher' }), current: state.filters.what === 'publisher' }] : []),
+        ] },
+        { label: 'Other lists', open: true, items: [
+          ...(canItems ? [{ label: 'Reports', count: reports, href: '/review/reports' }, { label: 'All items', href: '/review/items' }] : []),
+          ...(canItems && has(ctx.user, 'catalogue.manage') ? [{ label: 'Signed template catalogue', href: '/review/catalogue' }] : []),
+          ...(canPubs ? [{ label: 'All publishers', href: '/review/publishers' }] : []),
+        ] },
+      ];
+      const checksCell = (x) => {
+        if (x.what !== 'version') return '<span class="muted">—</span>';
+        const w = checkResults(x.checks).filter((c) => c.level === 'warning').length;
+        return String(w ? badge(`${w} to look at`, 'warn') : badge('Passed', 'ok'));
+      };
+      const body = renderListPage({
+        t: frameWords(ctx), base: '/review', query, eyebrow: 'Review', title: 'Review',
+        intro: 'What waits for a reviewer: new versions of items and publishers who asked to publish. Oldest first.',
+        badges: [...(canItems ? [`${versions.length} versions waiting`] : []), ...(canPubs ? [`${pubs.length} publishers waiting`] : []), ...(reports ? [`${reports} open reports`] : [])],
+        search: { placeholder: 'Item, version or publisher' }, filters, sort, state, result, groups, groupsLabel: 'Review lists',
+        columns: [
+          { key: 'label', label: 'What', width: 32, cls: 'wrap', html: (x) => `<a href="${esc(x.href)}">${esc(x.label)}</a>${x.slug ? ` <span class="muted mono">${esc(x.slug)}</span>` : ''}` },
+          { key: 'what', label: 'Waiting', width: 16, html: (x) => esc(WHAT[x.what]) },
+          { key: 'kind', label: 'Type', width: 10, html: (x) => esc(KINDS[x.kind] ?? '—') },
+          { key: 'publisher', label: 'Publisher', width: 16, cls: 'wrap' },
+          { key: 'checks', label: 'Checks', width: 10, html: checksCell },
+          { key: 'at', label: 'Sent', width: 10, html: (x) => String(when(ctx, x.at)) },
+        ],
+        empty: { title: 'Nothing waiting.', hint: 'New versions and publisher applications appear here.' },
       });
+      render(ctx, { title: 'Review', wide: true, body: raw(body) });
     });
 
     // ---- one version ----
@@ -211,21 +246,42 @@ ${field('Note to the publisher (needed to refuse)', textarea('note', '', { rows:
     // ---- all items: withdraw and restore ----
     r.get('/review/items', need('items.review'), async (req, res) => {
       const ctx = req.ctx;
-      const items = await db.all(`SELECT i.*, p.name AS publisher_name, v.version AS live_version FROM items i JOIN publishers p ON p.id = i.publisher_id
-        LEFT JOIN item_versions v ON v.id = i.live_version_id ORDER BY i.status, i.name`);
-      render(ctx, {
-        title: 'All items', wide: true,
-        body: html`<p class="muted"><a href="/review">Review</a></p><h1>All items</h1>${table(items, [
-  { label: 'Item', cell: (i) => html`<a href="/items/${i.slug}">${i.name}</a> <span class="muted">${KINDS[i.kind]}</span>` },
-  { label: 'Publisher', cell: (i) => i.publisher_name },
-  { label: 'State', cell: (i) => badge(i.status, i.status === 'live' ? 'ok' : 'warn') },
-  { label: 'Current', cell: (i) => i.live_version ?? '—' },
-  { label: 'Downloads', cell: (i) => i.downloads, num: true },
-  { label: 'Featured', cell: (i) => (i.status === 'live' ? form(ctx, `/review/items/${i.id}/feature`, button(Number(i.featured) ? 'Featured: take out' : 'Feature', { kind: 'secondary small', name: 'on', value: Number(i.featured) ? '0' : '1' }), { cls: 'inline' }) : '') },
-  { label: '', cell: (i) => (i.status === 'withdrawn' ? form(ctx, `/review/items/${i.id}/restore`, button('Put back', { kind: 'secondary' }), { cls: 'inline' })
-    : i.status === 'live' ? form(ctx, `/review/items/${i.id}/withdraw`, html`${input('reason', '', { required: true, max: 500, placeholder: 'Reason (shown)' })} ${button('Withdraw', { kind: 'danger' })}`, { cls: 'inline' }) : '') },
-])}`,
+      const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
+      const items = await db.all(`SELECT i.*, p.name AS publisher_name, p.slug AS publisher_slug, v.version AS live_version, li.label AS category_label FROM items i JOIN publishers p ON p.id = i.publisher_id
+        LEFT JOIN item_versions v ON v.id = i.live_version_id LEFT JOIN list_items li ON li.list = 'store_categories' AND li.code = i.category ORDER BY i.status, i.name`);
+      for (const i of items) { i.featured_on = Number(i.featured) ? 'yes' : 'no'; i.downloads = Number(i.downloads); i.category_label = i.category_label ?? i.category; }
+      const distinct = (k) => [...new Set(items.map((i) => i[k]).filter(Boolean))].sort();
+      const filters = [
+        { name: 'status', label: 'State', options: distinct('status').map((v) => ({ value: v, label: v })) },
+        { name: 'kind', label: 'Type', options: Object.entries(KINDS).map(([value, label]) => ({ value, label })) },
+        { name: 'category', label: 'Area', key: 'category_label', options: distinct('category_label').map((v) => ({ value: v, label: v })) },
+        { name: 'publisher', label: 'Publisher', key: 'publisher_name', options: distinct('publisher_name').map((v) => ({ value: v, label: v })) },
+        { name: 'featured', label: 'Featured', key: 'featured_on', options: [{ value: 'yes', label: 'Featured' }, { value: 'no', label: 'Not featured' }] },
+      ];
+      const sorts = { name: (a, b) => a.name.localeCompare(b.name), downloads: (a, b) => b.downloads - a.downloads || a.name.localeCompare(b.name), updated: (a, b) => String(b.updated_at).localeCompare(String(a.updated_at)) };
+      const sort = { name: 'sort', label: 'Sort', options: [{ value: 'name', label: 'Name' }, { value: 'downloads', label: 'Most downloaded' }, { value: 'updated', label: 'Latest change' }] };
+      const state = listState(query, { filters, sort });
+      const result = applyList(items, state, { searchIn: ['name', 'slug', 'summary', 'publisher_name', 'toolkit_id'], filters, sorts });
+      const groups = [{ label: 'States', open: true, items: distinct('status').map((s) => ({ label: s, count: items.filter((i) => i.status === s).length, href: hrefWith('/review/items', query, { status: state.filters.status === s ? null : s }), current: state.filters.status === s })) }];
+      const body = renderListPage({
+        t: frameWords(ctx), base: '/review/items', query, eyebrow: 'Review', title: 'All items',
+        intro: 'Every item in any state. Feature a live item on the home page, withdraw one with a reason that is shown, or put a withdrawn one back.',
+        badges: [`${items.length} items`, `${items.filter((i) => i.status === 'live').length} live`],
+        actions: '<a class="btn secondary" href="/review">Review</a>',
+        search: { placeholder: 'Name, address, summary or publisher' }, filters, sort, state, result, groups, groupsLabel: 'States',
+        columns: [
+          { key: 'name', label: 'Item', width: 24, cls: 'wrap', html: (i) => `<a href="/items/${esc(i.slug)}">${esc(i.name)}</a> <span class="muted">${esc(KINDS[i.kind] ?? i.kind)}</span>` },
+          { key: 'publisher_name', label: 'Publisher', width: 12, cls: 'wrap' },
+          { key: 'status', label: 'State', width: 8, html: (i) => String(badge(i.status, i.status === 'live' ? 'ok' : 'warn')) },
+          { key: 'live_version', label: 'Current', width: 8, cls: 'mono', html: (i) => esc(i.live_version ?? '—') },
+          { key: 'downloads', label: 'Downloads', width: 8, cls: 'num' },
+          { key: 'featured', label: 'Featured', width: 12, html: (i) => (i.status === 'live' ? String(form(ctx, `/review/items/${i.id}/feature`, button(Number(i.featured) ? 'Featured: take out' : 'Feature', { kind: 'secondary small', name: 'on', value: Number(i.featured) ? '0' : '1' }), { cls: 'inline' })) : '') },
+          { key: 'act', label: 'Withdraw or put back', width: 22, html: (i) => String(i.status === 'withdrawn' ? form(ctx, `/review/items/${i.id}/restore`, button('Put back', { kind: 'secondary' }), { cls: 'inline' })
+            : i.status === 'live' ? form(ctx, `/review/items/${i.id}/withdraw`, html`${input('reason', '', { required: true, max: 500, placeholder: 'Reason (shown)' })} ${button('Withdraw', { kind: 'danger' })}`, { cls: 'inline' }) : '') },
+        ],
+        empty: { title: 'No items match.' },
       });
+      render(ctx, { title: 'All items', wide: true, body: raw(body) });
     });
     r.post('/review/items/:id/withdraw', need('items.review'), async (req, res) => {
       const ctx = req.ctx;
@@ -261,26 +317,44 @@ ${field('Note to the publisher (needed to refuse)', textarea('note', '', { rows:
       await ctx.redirect('/review/items', `${item.name} is back.`);
     });
 
-    // ---- reports ----
+    // ---- reports (page kit): open, closed or all on the left (?show=; the old ?all=1 still shows all) ----
     r.get('/review/reports', need('items.review'), async (req, res) => {
       const ctx = req.ctx;
-      const show = req.query.all ? '' : " WHERE r.status = 'open'";
+      const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
+      const SHOW = { open: 'Open', closed: 'Closed', all: 'All' };
+      const show = SHOW[query.get('show')] ? query.get('show') : query.get('all') ? 'all' : 'open';
       const rows = await db.all(`SELECT r.*, i.name AS item_name, i.slug, i.status AS item_status, u.email FROM item_reports r JOIN items i ON i.id = r.item_id
-        LEFT JOIN users u ON u.id = r.user_id${show} ORDER BY r.created_at DESC LIMIT 200`);
+        LEFT JOIN users u ON u.id = r.user_id ORDER BY r.created_at DESC, r.id DESC`);
       const reasons = new Map((await S.lists.items('report_reasons', { all: true })).map((x) => [x.code, x.label]));
-      render(ctx, {
-        title: 'Reports', wide: true,
-        body: html`<p class="muted"><a href="/review">Review</a></p><h1>Reports</h1><p><a href="/review/reports${req.query.all ? '' : '?all=1'}">${req.query.all ? 'Open only' : 'Show closed too'}</a></p>
-${table(rows, [
-  { label: 'Item', cell: (x) => html`<a href="/items/${x.slug}">${x.item_name}</a> ${x.item_status !== 'live' ? badge(x.item_status, 'warn') : ''}` },
-  { label: 'Reason', cell: (x) => reasons.get(x.reason) ?? x.reason },
-  { label: 'Details', cell: (x) => html`<span class="small">${x.details ?? ''}</span>` },
-  { label: 'From', cell: (x) => html`<span class="small">${x.email ?? ''}</span>` },
-  { label: 'When', cell: (x) => when(ctx, x.created_at) },
-  { label: '', cell: (x) => (x.status === 'open' ? form(ctx, `/review/reports/${x.id}/close`, html`${input('note', '', { max: 1000, placeholder: 'What was done' })} ${button('Close', { kind: 'secondary' })}`, { cls: 'inline' }) : html`<span class="muted small">Closed: ${x.note ?? ''}</span>`) },
-], { empty: 'No reports.' })}
-<p class="muted small">To take an item out of the store, use <a href="/review/items">All items</a>.</p>`,
+      for (const x of rows) x.reason_label = reasons.get(x.reason) ?? x.reason;
+      const inShow = rows.filter((x) => show === 'all' || x.status === show);
+      const filters = [
+        { name: 'reason', label: 'Reason', options: [...reasons].map(([value, label]) => ({ value, label })) },
+        { name: 'item', label: 'Item', key: 'item_name', options: [...new Set(rows.map((x) => x.item_name))].sort().map((v) => ({ value: v, label: v })) },
+      ];
+      const sorts = { newest: (a, b) => String(b.created_at).localeCompare(String(a.created_at)) || b.id - a.id, oldest: (a, b) => String(a.created_at).localeCompare(String(b.created_at)) || a.id - b.id };
+      const sort = { name: 'sort', label: 'Sort', options: [{ value: 'newest', label: 'Newest first' }, { value: 'oldest', label: 'Oldest first' }] };
+      const state = listState(query, { filters, sort });
+      const result = applyList(inShow, state, { searchIn: ['item_name', 'details', 'email', 'reason_label'], filters, sorts });
+      const groups = [{ label: 'Reports', open: true, items: Object.entries(SHOW).map(([k, label]) => ({ label, count: k === 'all' ? rows.length : rows.filter((x) => x.status === k).length, href: hrefWith('/review/reports', query, { show: k, all: null }), current: k === show })) }];
+      const body = renderListPage({
+        t: frameWords(ctx), base: '/review/reports', query, eyebrow: 'Review', title: 'Reports',
+        intro: 'Problems people reported with an item. Close a report with what was done; to take an item out of the store, use All items.',
+        badges: [`${rows.filter((x) => x.status === 'open').length} open`, `${rows.length} in all`],
+        actions: '<a class="btn secondary" href="/review/items">All items</a>',
+        search: { placeholder: 'Item, details or who reported' }, filters, sort, state, result, groups, groupsLabel: 'Reports',
+        columns: [
+          { key: 'item_name', label: 'Item', width: 18, cls: 'wrap', html: (x) => `<a href="/items/${esc(x.slug)}">${esc(x.item_name)}</a>${x.item_status !== 'live' ? ` ${badge(x.item_status, 'warn')}` : ''}` },
+          { key: 'reason_label', label: 'Reason', width: 14, cls: 'wrap' },
+          { key: 'details', label: 'Details', width: 20, cls: 'wrap', html: (x) => `<span class="small">${esc(x.details ?? '')}</span>` },
+          { key: 'email', label: 'From', width: 12, cls: 'wrap', html: (x) => `<span class="small">${esc(x.email ?? '')}</span>` },
+          { key: 'created_at', label: 'When', width: 10, html: (x) => String(when(ctx, x.created_at)) },
+          { key: 'act', label: 'Close', width: 20, html: (x) => String(x.status === 'open' ? form(ctx, `/review/reports/${x.id}/close`, html`${input('note', '', { max: 1000, placeholder: 'What was done' })} ${button('Close', { kind: 'secondary' })}`, { cls: 'inline' }) : html`<span class="muted small">Closed: ${x.note ?? ''}</span>`) },
+        ],
+        empty: { title: 'No reports.', hint: show === 'open' ? 'Nothing open. Closed reports are under Closed.' : 'Try another choice on the left.' },
       });
+      const keep = `<input type="hidden" name="show" value="${esc(show)}">`;
+      render(ctx, { title: 'Reports', wide: true, body: raw(body.replace(/(<form class="ok-filters"[^>]*>)/, (m) => `${m}${keep}`)) });
     });
     r.post('/review/reports/:id/close', need('items.review'), async (req, res) => {
       const ctx = req.ctx;

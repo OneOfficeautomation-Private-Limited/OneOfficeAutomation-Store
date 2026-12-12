@@ -74,6 +74,15 @@ Settings come from the environment (`src/config.mjs`): `STORE_BASE_URL`, `STORE_
 `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`, and `VENDOR_PUBLIC_KEY` (built in; only if the vendor
 key is ever replaced). Server setup: `docs/SETUP.md`.
 
+Single sign-on with oneofficeautomation.com (`SSO=on` and the `SSO_*` values, see `packages/portal-core/docs/SSO.md`):
+
+| Switch | What it does |
+|---|---|
+| `SSO_OPEN=on` | Anyone with a oneofficeautomation.com account may open the store without approval (the store is open: set it on). Signed out, the store offers Register, Customer or partner sign in, and Employee sign in |
+| `SSO_STAFF_ONLY_ADMIN` | `on`: the staff screens (`/admin…`) open only after an employee sign-in (two steps, account marked staff). Keep it `off` until .com marks staff accounts |
+| `PERMISSIONS_FROM_COM` | `on`: every 15 minutes the permission table goes to .com and comes back from its Admin screen. Keep it `off` until .com has the endpoint |
+| `PORTAL_FRAME=off` | Brings back the old header and footer instead of the shared frame |
+
 ## Later
 
 - "Get from Store" inside the product (a separate list of changes in the Platform).
