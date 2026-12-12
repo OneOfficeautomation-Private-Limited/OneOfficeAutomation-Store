@@ -121,10 +121,10 @@ export const itemsModule = {
     { key: 'version.submitted', label: 'Version sent for review (to reviewers)', subject: 'To review: {{item}} {{version}}', body: '{{publisher}} sent {{item}} {{version}} ({{kind}}) for review.\n\nReview it: {{site}}/review/versions/{{id}}\n' },
   ],
   menu: (ctx) => [
-    { href: '/items', label: 'Browse', public: true, order: 10 },
-    { href: '/items?kind=template', label: 'Templates', public: true, order: 11 },
-    { href: '/items?kind=toolkit', label: 'Toolkits', public: true, order: 12 },
-    ...(ctx.user && (has(ctx.user, 'publishers.apply') || has(ctx.user, 'items.publish')) ? [{ href: '/publish', label: 'Publish', order: 20 }] : []),
+    { href: '/items', label: 'All items', group: 'Browse', public: true, order: 10 },
+    { href: '/items?kind=template', label: 'Templates', group: 'Browse', public: true, order: 11 },
+    { href: '/items?kind=toolkit', label: 'Toolkits', group: 'Browse', public: true, order: 12 },
+    ...(ctx.user && (has(ctx.user, 'publishers.apply') || has(ctx.user, 'items.publish')) ? [{ href: '/publish', label: 'Publish', group: 'My items', order: 20 }] : []),
   ],
   setupLinks: () => [{ group: 'Store', href: '/admin/lists', label: 'Categories and licences (Lists)', perm: 'admin.lists' }],
   routes(r, S) {
