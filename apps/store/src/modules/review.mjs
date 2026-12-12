@@ -82,7 +82,7 @@ export const reviewModule = {
     { key: 'item.withdrawn', label: 'Item withdrawn by a reviewer (to the publisher)', subject: 'Withdrawn: {{item}}', body: 'A reviewer took {{item}} out of the store.\n\nReason: {{note}}\n\n{{site}}/items/{{slug}}/edit\n' },
     { key: 'report.new', label: 'Item reported (to reviewers)', subject: 'Reported: {{item}}', body: 'Someone reported {{item}}: {{reason}}.\n\n{{details}}\n\n{{site}}/review/reports\n' },
   ],
-  menu: (ctx) => (has(ctx.user, 'items.review') || has(ctx.user, 'publishers.review') ? [{ href: '/review', label: 'Review', order: 30 }] : []),
+  menu: (ctx) => (has(ctx.user, 'items.review') || has(ctx.user, 'publishers.review') ? [{ href: '/review', label: 'Review', group: 'Admin', order: 30 }] : []),
   setupLinks: () => [
     { group: 'Store', href: '/review/catalogue', label: 'Signed template catalogue', perm: 'catalogue.manage' },
     { group: 'Store', href: '/admin/lists', label: 'Review checklist and report reasons (Lists)', perm: 'admin.lists' },

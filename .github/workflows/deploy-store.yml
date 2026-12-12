@@ -8,7 +8,7 @@ name: Deploy store
 on:
   push:
     branches: [main]
-    paths: [apps/store/**, packages/portal-core/**, packages/brand/**, package-lock.json, deploy/pack-node.sh, deploy/vps/gate/**, .github/workflows/deploy-store.yml]
+    paths: [apps/store/**, packages/portal-core/**, packages/portal-frame/**, packages/brand/**, package-lock.json, deploy/pack-node.sh, deploy/vps/gate/**, .github/workflows/deploy-store.yml]
   workflow_dispatch:
     inputs:
       action:
