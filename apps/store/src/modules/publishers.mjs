@@ -1,7 +1,9 @@
 // Publishers: who may publish (D19, 3 Dec 2026: ONEOFFICEAUTOMATION staff, and partners a reviewer approves). A signed-in
 // person applies for a publisher name; a reviewer approves or refuses it. The publisher's members manage its items; its
 // public key (from `ooa toolkit keygen`) checks the signature of every toolkit it uploads.
-import { html, field, textBlock } from '@ooa-portals/portal-core/html.mjs';
+import { html, field, textBlock, esc, raw } from '@ooa-portals/portal-core/html.mjs';
+import { listState, applyList, hrefWith, renderListPage } from '@ooa-portals/portal-frame/kit.mjs';
+import { frameWords } from '@ooa-portals/portal-core/frame.mjs';
 import { render, need, str, int, notFound, forbidden } from '@ooa-portals/portal-core/app.mjs';
 import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
 import { has } from '@ooa-portals/portal-core/rbac.mjs';
@@ -60,8 +62,8 @@ export const publishersModule = {
   ],
   roles: [
     { code: 'admin', grants: { 'publishers.apply': 'all', 'publishers.review': 'all', 'items.publish': 'all' } },
-    { code: 'store_reviewer', name: 'Store reviewer', audience: 'staff', description: 'Reviews publishers, new versions and reports; signs off the catalogue.', grants: { 'publishers.review': 'all', 'publishers.apply': 'all' } },
-    { code: 'member', name: 'Member', audience: 'member', description: 'Everyone with an account: downloads, reports, may apply to publish.', grants: { 'publishers.apply': 'all' } },
+    { code: 'store_reviewer', name: 'Store reviewer', audience: 'staff', shared: 'staff', description: 'Reviews publishers, new versions and reports; signs off the catalogue.', grants: { 'publishers.review': 'all', 'publishers.apply': 'all' } },
+    { code: 'member', name: 'Member', audience: 'member', shared: 'member', description: 'Everyone with an account: downloads, reports, may apply to publish.', grants: { 'publishers.apply': 'all' } },
     { code: 'publisher', name: 'Publisher', audience: 'member', description: "Publishes for the publishers they belong to.", grants: { 'items.publish': 'own' } },
   ],
   templates: [
@@ -210,16 +212,29 @@ ${field('Toolkit signing key', textarea('public_key', p.public_key, { rows: 2, m
     // ---- review of applications ----
     r.get('/review/publishers', need('publishers.review'), async (req, res) => {
       const ctx = req.ctx;
+      const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
       const list = await db.all("SELECT p.*, u.name AS by_name, u.email AS by_email FROM publishers p LEFT JOIN users u ON u.id = p.created_by ORDER BY CASE WHEN p.status = 'pending' THEN 0 ELSE 1 END, p.created_at DESC");
-      render(ctx, {
-        title: 'Publishers', wide: true,
-        body: html`<h1>Publishers</h1>${table(list, [
-          { label: 'Publisher', cell: (p) => html`<a href="/review/publishers/${p.id}">${p.name}</a> <span class="mono muted">${p.slug}</span>` },
-          { label: 'Asked by', cell: (p) => (p.by_name ? html`${p.by_name} <span class="muted">${p.by_email}</span>` : html`<span class="muted">—</span>`) },
-          { label: 'Since', cell: (p) => when(ctx, p.created_at) },
-          { label: 'State', cell: (p) => badge(p.status, p.status === 'approved' ? 'ok' : p.status === 'pending' ? 'warn' : 'bad') },
-        ])}`,
+      const statuses = [...new Set(list.map((p) => p.status))];
+      const filters = [{ name: 'status', label: 'State', options: statuses.map((v) => ({ value: v, label: v })) }];
+      const sorts = { waiting: () => 0, name: (a, b) => a.name.localeCompare(b.name), since: (a, b) => String(b.created_at).localeCompare(String(a.created_at)) };
+      const sort = { name: 'sort', label: 'Sort', options: [{ value: 'waiting', label: 'Waiting first' }, { value: 'name', label: 'Name' }, { value: 'since', label: 'Newest first' }] };
+      const state = listState(query, { filters, sort });
+      const result = applyList(list, state, { searchIn: ['name', 'slug', 'by_name', 'by_email'], filters, sorts });
+      const groups = [{ label: 'States', open: true, items: statuses.map((s) => ({ label: s, count: list.filter((p) => p.status === s).length, href: hrefWith('/review/publishers', query, { status: state.filters.status === s ? null : s }), current: state.filters.status === s })) }];
+      const body = renderListPage({
+        t: frameWords(ctx), base: '/review/publishers', query, eyebrow: 'Review', title: 'Publishers',
+        intro: 'Companies that publish in the store, and those that asked to.',
+        badges: [`${list.length} publishers`, `${list.filter((p) => p.status === 'pending').length} waiting`],
+        search: { placeholder: 'Name, address or who asked' }, filters, sort, state, result, groups, groupsLabel: 'States',
+        columns: [
+          { key: 'name', label: 'Publisher', width: 34, cls: 'wrap', html: (p) => `<a href="/review/publishers/${esc(p.id)}">${esc(p.name)}</a> <span class="mono muted">${esc(p.slug)}</span>` },
+          { key: 'by_name', label: 'Asked by', width: 30, cls: 'wrap', html: (p) => (p.by_name ? `${esc(p.by_name)} <span class="muted">${esc(p.by_email)}</span>` : '<span class="muted">—</span>') },
+          { key: 'created_at', label: 'Since', width: 16, html: (p) => String(when(ctx, p.created_at)) },
+          { key: 'status', label: 'State', width: 14, html: (p) => String(badge(p.status, p.status === 'approved' ? 'ok' : p.status === 'pending' ? 'warn' : 'bad')) },
+        ],
+        empty: { title: 'No publishers match.' },
       });
+      render(ctx, { title: 'Publishers', wide: true, body: raw(body) });
     });
     r.get('/review/publishers/:id', need('publishers.review'), async (req, res) => {
       const ctx = req.ctx;

@@ -13,6 +13,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@ooa-portals/portal-core": "0.1.0"
+    "@ooa-portals/portal-core": "0.1.0",
+    "@ooa-portals/portal-frame": "0.2.0"
   }
 }

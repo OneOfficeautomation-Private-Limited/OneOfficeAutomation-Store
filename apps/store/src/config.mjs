@@ -13,9 +13,13 @@ export function configFromEnv(env = process.env) {
   const oauth = {};
   if (env.GOOGLE_CLIENT_ID) oauth.google = { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET };
   if (env.GITHUB_CLIENT_ID) oauth.github = { clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET };
+  const sso = ssoConfigFromEnv(env, 'store');
   return {
     site: {
       id: 'store', name: 'ONEOFFICEAUTOMATION store', label: 'Store', cookie: 'ooa_store', css: 'store.css', audiences: [['staff', 'Staff'], ['member', 'Members']],
+      // signed out: Register, Customer or partner sign in, Employee sign in. The store is open to anyone with a .com
+      // account (SSO_OPEN=on), so all three show; only with single sign-on on (without it: the one Sign in button)
+      ...(sso?.enabled ? { signIn: ['register', 'customer', 'employee'] } : {}),
       // the few words beside the sign-in form
       pitch: {
         title: 'Templates and toolkits for One CommandCenter',
@@ -38,7 +42,7 @@ export function configFromEnv(env = process.env) {
     setupToken: env.STORE_SETUP_TOKEN && env.STORE_SETUP_TOKEN.length >= 24 ? env.STORE_SETUP_TOKEN : null,
     oauth,
     // single sign-on with oneofficeautomation.com (SSO=on and the SSO_* values; see packages/portal-core/docs/SSO.md)
-    sso: ssoConfigFromEnv(env, 'store'),
+    sso,
     vendorPublicKey: env.VENDOR_PUBLIC_KEY || VENDOR_PUBLIC_KEY,
   };
 }

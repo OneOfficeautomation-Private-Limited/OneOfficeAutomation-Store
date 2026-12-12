@@ -459,3 +459,65 @@ test('screenshots: PNG and JPEG only, checked by their first bytes, at most 5 an
   assert.match(await (await fetch(`${base}/items`)).text(), /\/items\/invoice-reader\/images\/\d+/, 'the card shows the first picture');
   assert.equal((await fetch(`${base}/items/invoice-reader/images/999999`)).status, 404);
 });
+
+test('browse list in the page kit: filters in the address, numbering on page 2, chips, groups, no inline style or script', async () => {
+  const pub = (await db.get("SELECT id FROM publishers WHERE slug = 'oneofficeautomation'")).id;
+  for (let i = 0; i < 30; i++) {
+    await db.insert('items', { slug: `kit-item-${i}`, kind: i % 3 ? 'template' : 'toolkit', publisher_id: pub, name: `Kitlist item ${String(i).padStart(2, '0')}`, summary: `Summary ${i}`, category: i % 2 ? 'finance' : 'it', licence: 'free-change', support: 'https://oneofficeautomation.com/contact', status: 'live', downloads: i, created_at: now(), updated_at: `2026-12-01 10:${String(i).padStart(2, '0')}:00` });
+  }
+  await db.insert('items', { slug: 'kit-item-draft', kind: 'template', publisher_id: pub, name: 'Kitlist draft', summary: 'x', category: 'it', licence: 'free-change', support: 'https://oneofficeautomation.com/contact', status: 'draft', created_at: now(), updated_at: now() });
+  const h1 = await (await fetch(`${base}/items?q=kitlist&per=25`)).text();
+  assert.match(h1, /class="ok-page-kit"/);
+  assert.match(h1, /Showing 1–25 of 30/);
+  assert.doesNotMatch(h1, /Kitlist draft/, 'only live items');
+  assert.match(h1, /<td class="ok-num">1<\/td>/);
+  assert.match(h1, /href="\/items\?q=kitlist&amp;per=25&amp;page=2"/);
+  assert.match(h1, /Areas/);
+  assert.match(h1, /<span>Finance<\/span><span class="ok-n">15<\/span>/, 'the area group counts under the search');
+  assert.doesNotMatch(h1, /style=|<script>/, 'no inline style or script');
+  const h2 = await (await fetch(`${base}/items?q=kitlist&per=25&page=2`)).text();
+  assert.match(h2, /<td class="ok-num">26<\/td>/, 'numbering goes on on page 2');
+  const h3 = await (await fetch(`${base}/items?q=kitlist&category=finance&kind=template`)).text();
+  assert.match(h3, /Showing 1–10 of 10/);
+  assert.match(h3, /class="ok-chip">Area: Finance<a href="\/items\?q=kitlist&amp;kind=template"/, 'the chip removes only its filter');
+  assert.match(h3, /<h1 class="ok-title">Finance<\/h1>/);
+  const h4 = await (await fetch(`${base}/items?q=kitlist&sort=popular`)).text();
+  assert.ok(h4.indexOf('Kitlist item 29') < h4.indexOf('Kitlist item 28'), 'most downloaded first');
+  assert.match(await (await fetch(`${base}/items?q=kitlist&category=nonsense`)).text(), /of 30/, 'an unknown value is ignored');
+});
+
+test('review lists in the page kit; Who has access for administrators only', async () => {
+  // administrators review too (items.review, publishers.review); one sign-in each, the sign-in limit is 8 per address
+  const rv = await signedIn('admin@x.test');
+  const items = await (await rv.go('/review/items?q=kitlist&status=draft')).text();
+  assert.match(items, /class="ok-page-kit"/);
+  assert.match(items, /Kitlist draft/);
+  assert.doesNotMatch(items, /Kitlist item 01/);
+  assert.match(items, /class="ok-chip">State: draft/);
+  const live = await (await rv.go('/review/items?q=kitlist+item+05')).text();
+  assert.match(live, /name="_csrf"/, 'the withdraw and feature forms stay');
+  assert.match(live, /\/review\/items\/\d+\/withdraw/);
+  assert.doesNotMatch(live, /style=|<script>/);
+  const pubs = await (await rv.go('/review/publishers?status=approved')).text();
+  assert.match(pubs, /class="ok-page-kit"/);
+  assert.match(pubs, /ONEOFFICEAUTOMATION/);
+  const m = await signedIn('o@other.test');
+  assert.equal((await m.go('/review/items')).status, 403);
+  assert.equal((await m.go('/admin/access')).status, 403);
+  const adm = rv;
+  const acc = await adm.go('/admin/access');
+  assert.equal(acc.status, 200);
+  const h = await acc.text();
+  assert.match(h, /Who has access/);
+  assert.match(h, /rev@x\.test/);
+  assert.match(h, /Staff/, 'the store reviewer is under the shared role Staff');
+  assert.equal((await adm.go('/admin/permissions')).status, 200);
+});
+
+test('the menu has an icon on every entry, so the folded rail can be read', async () => {
+  const h = await (await fetch(`${base}/items`)).text();
+  const tree = h.slice(h.indexOf('<nav class="of-tree"'), h.indexOf('</nav>', h.indexOf('<nav class="of-tree"')));
+  const items = tree.match(/<a class="of-item"[\s\S]*?<\/a>/g) ?? [];
+  assert.ok(items.length >= 4);
+  for (const it of items) assert.match(it, /<svg class="of-ico"/, `icon for ${it.slice(0, 80)}`);
+});

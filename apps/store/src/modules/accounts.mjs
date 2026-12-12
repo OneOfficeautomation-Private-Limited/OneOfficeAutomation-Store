@@ -10,6 +10,6 @@ export const accountsModule = createAccountsModule({
   setupNext: 'Next: add reviewers under Setup > People, and check the categories under Lists.',
   signupIntro: () => 'An account is free. It lets you download templates and toolkits, report an item, and apply to publish.',
   extraRoles: [
-    { code: 'store_reviewer', name: 'Store reviewer', audience: 'staff', description: 'Reviews publishers, versions and reports; publishes the signed catalogue.', grants: { 'admin.lists': 'all', 'audit.view': 'all' } },
+    { code: 'store_reviewer', name: 'Store reviewer', audience: 'staff', shared: 'staff', description: 'Reviews publishers, versions and reports; publishes the signed catalogue.', grants: { 'admin.lists': 'all', 'audit.view': 'all' } },
   ],
 });

@@ -5,7 +5,9 @@
 // checks against the approved versions before serving it at /catalogue/templates.json.
 import path from 'node:path';
 import { readFile, writeFile, mkdir, rename } from 'node:fs/promises';
-import { html, field, select, textBlock } from '@ooa-portals/portal-core/html.mjs';
+import { html, field, select, textBlock, esc, raw } from '@ooa-portals/portal-core/html.mjs';
+import { listState, applyList, hrefWith, renderListPage } from '@ooa-portals/portal-frame/kit.mjs';
+import { frameWords } from '@ooa-portals/portal-core/frame.mjs';
 import { render, need, str, int, notFound, ids } from '@ooa-portals/portal-core/app.mjs';
 import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
 import { has } from '@ooa-portals/portal-core/rbac.mjs';
@@ -82,7 +84,7 @@ export const reviewModule = {
     { key: 'item.withdrawn', label: 'Item withdrawn by a reviewer (to the publisher)', subject: 'Withdrawn: {{item}}', body: 'A reviewer took {{item}} out of the store.\n\nReason: {{note}}\n\n{{site}}/items/{{slug}}/edit\n' },
     { key: 'report.new', label: 'Item reported (to reviewers)', subject: 'Reported: {{item}}', body: 'Someone reported {{item}}: {{reason}}.\n\n{{details}}\n\n{{site}}/review/reports\n' },
   ],
-  menu: (ctx) => (has(ctx.user, 'items.review') || has(ctx.user, 'publishers.review') ? [{ href: '/review', label: 'Review', group: 'Admin', order: 30 }] : []),
+  menu: (ctx) => (has(ctx.user, 'items.review') || has(ctx.user, 'publishers.review') ? [{ href: '/review', label: 'Review', group: 'Admin', order: 30, icon: 'check2' }] : []),
   setupLinks: () => [
     { group: 'Store', href: '/review/catalogue', label: 'Signed template catalogue', perm: 'catalogue.manage' },
     { group: 'Store', href: '/admin/lists', label: 'Review checklist and report reasons (Lists)', perm: 'admin.lists' },
@@ -211,21 +213,42 @@ ${field('Note to the publisher (needed to refuse)', textarea('note', '', { rows:
     // ---- all items: withdraw and restore ----
     r.get('/review/items', need('items.review'), async (req, res) => {
       const ctx = req.ctx;
-      const items = await db.all(`SELECT i.*, p.name AS publisher_name, v.version AS live_version FROM items i JOIN publishers p ON p.id = i.publisher_id
-        LEFT JOIN item_versions v ON v.id = i.live_version_id ORDER BY i.status, i.name`);
-      render(ctx, {
-        title: 'All items', wide: true,
-        body: html`<p class="muted"><a href="/review">Review</a></p><h1>All items</h1>${table(items, [
-  { label: 'Item', cell: (i) => html`<a href="/items/${i.slug}">${i.name}</a> <span class="muted">${KINDS[i.kind]}</span>` },
-  { label: 'Publisher', cell: (i) => i.publisher_name },
-  { label: 'State', cell: (i) => badge(i.status, i.status === 'live' ? 'ok' : 'warn') },
-  { label: 'Current', cell: (i) => i.live_version ?? '—' },
-  { label: 'Downloads', cell: (i) => i.downloads, num: true },
-  { label: 'Featured', cell: (i) => (i.status === 'live' ? form(ctx, `/review/items/${i.id}/feature`, button(Number(i.featured) ? 'Featured: take out' : 'Feature', { kind: 'secondary small', name: 'on', value: Number(i.featured) ? '0' : '1' }), { cls: 'inline' }) : '') },
-  { label: '', cell: (i) => (i.status === 'withdrawn' ? form(ctx, `/review/items/${i.id}/restore`, button('Put back', { kind: 'secondary' }), { cls: 'inline' })
-    : i.status === 'live' ? form(ctx, `/review/items/${i.id}/withdraw`, html`${input('reason', '', { required: true, max: 500, placeholder: 'Reason (shown)' })} ${button('Withdraw', { kind: 'danger' })}`, { cls: 'inline' }) : '') },
-])}`,
+      const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
+      const items = await db.all(`SELECT i.*, p.name AS publisher_name, p.slug AS publisher_slug, v.version AS live_version, li.label AS category_label FROM items i JOIN publishers p ON p.id = i.publisher_id
+        LEFT JOIN item_versions v ON v.id = i.live_version_id LEFT JOIN list_items li ON li.list = 'store_categories' AND li.code = i.category ORDER BY i.status, i.name`);
+      for (const i of items) { i.featured_on = Number(i.featured) ? 'yes' : 'no'; i.downloads = Number(i.downloads); i.category_label = i.category_label ?? i.category; }
+      const distinct = (k) => [...new Set(items.map((i) => i[k]).filter(Boolean))].sort();
+      const filters = [
+        { name: 'status', label: 'State', options: distinct('status').map((v) => ({ value: v, label: v })) },
+        { name: 'kind', label: 'Type', options: Object.entries(KINDS).map(([value, label]) => ({ value, label })) },
+        { name: 'category', label: 'Area', key: 'category_label', options: distinct('category_label').map((v) => ({ value: v, label: v })) },
+        { name: 'publisher', label: 'Publisher', key: 'publisher_name', options: distinct('publisher_name').map((v) => ({ value: v, label: v })) },
+        { name: 'featured', label: 'Featured', key: 'featured_on', options: [{ value: 'yes', label: 'Featured' }, { value: 'no', label: 'Not featured' }] },
+      ];
+      const sorts = { name: (a, b) => a.name.localeCompare(b.name), downloads: (a, b) => b.downloads - a.downloads || a.name.localeCompare(b.name), updated: (a, b) => String(b.updated_at).localeCompare(String(a.updated_at)) };
+      const sort = { name: 'sort', label: 'Sort', options: [{ value: 'name', label: 'Name' }, { value: 'downloads', label: 'Most downloaded' }, { value: 'updated', label: 'Latest change' }] };
+      const state = listState(query, { filters, sort });
+      const result = applyList(items, state, { searchIn: ['name', 'slug', 'summary', 'publisher_name', 'toolkit_id'], filters, sorts });
+      const groups = [{ label: 'States', open: true, items: distinct('status').map((s) => ({ label: s, count: items.filter((i) => i.status === s).length, href: hrefWith('/review/items', query, { status: state.filters.status === s ? null : s }), current: state.filters.status === s })) }];
+      const body = renderListPage({
+        t: frameWords(ctx), base: '/review/items', query, eyebrow: 'Review', title: 'All items',
+        intro: 'Every item in any state. Feature a live item on the home page, withdraw one with a reason that is shown, or put a withdrawn one back.',
+        badges: [`${items.length} items`, `${items.filter((i) => i.status === 'live').length} live`],
+        actions: '<a class="btn secondary" href="/review">Review</a>',
+        search: { placeholder: 'Name, address, summary or publisher' }, filters, sort, state, result, groups, groupsLabel: 'States',
+        columns: [
+          { key: 'name', label: 'Item', width: 24, cls: 'wrap', html: (i) => `<a href="/items/${esc(i.slug)}">${esc(i.name)}</a> <span class="muted">${esc(KINDS[i.kind] ?? i.kind)}</span>` },
+          { key: 'publisher_name', label: 'Publisher', width: 12, cls: 'wrap' },
+          { key: 'status', label: 'State', width: 8, html: (i) => String(badge(i.status, i.status === 'live' ? 'ok' : 'warn')) },
+          { key: 'live_version', label: 'Current', width: 8, cls: 'mono', html: (i) => esc(i.live_version ?? '—') },
+          { key: 'downloads', label: 'Downloads', width: 8, cls: 'num' },
+          { key: 'featured', label: 'Featured', width: 12, html: (i) => (i.status === 'live' ? String(form(ctx, `/review/items/${i.id}/feature`, button(Number(i.featured) ? 'Featured: take out' : 'Feature', { kind: 'secondary small', name: 'on', value: Number(i.featured) ? '0' : '1' }), { cls: 'inline' })) : '') },
+          { key: 'act', label: 'Withdraw or put back', width: 22, html: (i) => String(i.status === 'withdrawn' ? form(ctx, `/review/items/${i.id}/restore`, button('Put back', { kind: 'secondary' }), { cls: 'inline' })
+            : i.status === 'live' ? form(ctx, `/review/items/${i.id}/withdraw`, html`${input('reason', '', { required: true, max: 500, placeholder: 'Reason (shown)' })} ${button('Withdraw', { kind: 'danger' })}`, { cls: 'inline' }) : '') },
+        ],
+        empty: { title: 'No items match.' },
       });
+      render(ctx, { title: 'All items', wide: true, body: raw(body) });
     });
     r.post('/review/items/:id/withdraw', need('items.review'), async (req, res) => {
       const ctx = req.ctx;

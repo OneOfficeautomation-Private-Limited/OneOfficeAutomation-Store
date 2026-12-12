@@ -4,7 +4,9 @@
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
-import { html, field, select, textBlock, raw } from '@ooa-portals/portal-core/html.mjs';
+import { html, field, select, textBlock, raw, esc } from '@ooa-portals/portal-core/html.mjs';
+import { listState, applyList, hrefWith, renderListPage } from '@ooa-portals/portal-frame/kit.mjs';
+import { frameWords } from '@ooa-portals/portal-core/frame.mjs';
 import { render, need, str, int, notFound, forbidden } from '@ooa-portals/portal-core/app.mjs';
 import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
 import { has } from '@ooa-portals/portal-core/rbac.mjs';
@@ -121,10 +123,10 @@ export const itemsModule = {
     { key: 'version.submitted', label: 'Version sent for review (to reviewers)', subject: 'To review: {{item}} {{version}}', body: '{{publisher}} sent {{item}} {{version}} ({{kind}}) for review.\n\nReview it: {{site}}/review/versions/{{id}}\n' },
   ],
   menu: (ctx) => [
-    { href: '/items', label: 'All items', group: 'Browse', public: true, order: 10 },
-    { href: '/items?kind=template', label: 'Templates', group: 'Browse', public: true, order: 11 },
-    { href: '/items?kind=toolkit', label: 'Toolkits', group: 'Browse', public: true, order: 12 },
-    ...(ctx.user && (has(ctx.user, 'publishers.apply') || has(ctx.user, 'items.publish')) ? [{ href: '/publish', label: 'Publish', group: 'My items', order: 20 }] : []),
+    { href: '/items', label: 'All items', group: 'Browse', public: true, order: 10, icon: 'grid' },
+    { href: '/items?kind=template', label: 'Templates', group: 'Browse', public: true, order: 11, icon: 'doc' },
+    { href: '/items?kind=toolkit', label: 'Toolkits', group: 'Browse', public: true, order: 12, icon: 'box' },
+    ...(ctx.user && (has(ctx.user, 'publishers.apply') || has(ctx.user, 'items.publish')) ? [{ href: '/publish', label: 'Publish', group: 'My items', order: 20, icon: 'upload' }] : []),
   ],
   setupLinks: () => [{ group: 'Store', href: '/admin/lists', label: 'Categories and licences (Lists)', perm: 'admin.lists' }],
   routes(r, S) {
@@ -160,49 +162,88 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       });
     });
 
+    // the browse list in the page kit (look A): areas and types on the left, search, filters, sort, numbered table with
+    // name and summary, 25/50/100 a page. Counting and paging in SQL; "works with my version" compares versions in code.
     r.get('/items', async (req, res) => {
       const ctx = req.ctx;
-      const q = { q: str(req.query.q, 100), kind: str(req.query.kind, 20), category: str(req.query.category, 60), publisher: str(req.query.publisher, 60), product: str(req.query.product, 40), sort: str(req.query.sort, 10) };
-      const where = ["i.status = 'live'"];
-      const args = [];
-      if (q.q) { where.push('(LOWER(i.name) LIKE ? OR LOWER(i.summary) LIKE ? OR LOWER(i.tags) LIKE ? OR LOWER(i.toolkit_id) LIKE ?)'); const like = `%${q.q.toLowerCase().replace(/[%_\\]/g, '')}%`; args.push(like, like, like, like); }
-      if (KINDS[q.kind]) { where.push('i.kind = ?'); args.push(q.kind); }
-      if (q.category) { where.push('i.category = ?'); args.push(q.category); }
-      if (q.publisher) { where.push('p.slug = ?'); args.push(q.publisher); }
-      const order = q.sort === 'popular' ? 'i.downloads DESC, i.name' : q.sort === 'name' ? 'i.name' : 'i.updated_at DESC';
-      const page = pageOf(ctx);
-      let rows = await db.all(`${ITEM_SELECT} WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ? OFFSET ?`, [...args, 500, 0]);
-      if (q.product && VERSION_RE.test(q.product)) rows = rows.filter((i) => !i.min_product || compareVersions(i.min_product, q.product) <= 0);
-      const shown = rows.slice((page - 1) * PAGE, page * PAGE);
+      const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
       const { categories } = await lists();
       const counts = await areaCounts();
       const pubs = await db.all("SELECT p.slug, p.name, COUNT(i.id) AS n FROM publishers p JOIN items i ON i.publisher_id = p.id AND i.status = 'live' WHERE p.status = 'approved' GROUP BY p.slug, p.name ORDER BY p.name");
-      // a link that changes one filter and keeps the others (the page goes back to 1)
-      const link = (k, v) => { const x = new URLSearchParams(Object.entries(q).filter(([key, val]) => val && key !== k)); if (v) x.set(k, v); const t = x.toString(); return `/items${t ? `?${t}` : ''}`; };
-      const opt = (k, v, label, n) => html`<li><a href="${link(k, v)}"${raw((q[k] || '') === (v || '') ? ' aria-current="page"' : '')}>${label}${n != null ? html` <span class="n">${n}</span>` : ''}</a></li>`;
-      const heading = q.category ? categories.find((c) => c.code === q.category)?.label ?? 'Browse' : KINDS[q.kind] ? `${KINDS[q.kind]}s` : 'Browse';
-      render(ctx, {
-        title: heading, wide: true,
-        hero: heroSlim({
-          crumbs: [['/', 'Store'], heading], title: heading,
-          meta: searchBox({ action: '/items', value: q.q, placeholder: 'Search templates and toolkits', label: 'Search the store', id: 'browse-q', hidden: ['kind', 'category', 'publisher', 'product', 'sort'].filter((k) => q[k]).map((k) => [k, q[k]]) }),
-        }),
-        body: html`<div class="browse">
-<aside class="filter-col" aria-label="Filters">
-<form method="get" action="/items">${['q', 'kind', 'category', 'publisher', 'sort'].filter((k) => q[k]).map((k) => html`<input type="hidden" name="${k}" value="${q[k]}">`)}
-<label class="field"><span>Works with my version</span><input type="text" name="product" value="${q.product}" maxlength="40" placeholder="e.g. 0.2.0"></label>
-<button class="btn secondary">Apply</button></form>
-<h2>Type</h2><ul class="facets">${opt('kind', '', 'All types')}${Object.entries(KINDS).map(([v, l]) => opt('kind', v, `${l}s`))}</ul>
-<h2>Area</h2><ul class="facets">${opt('category', '', 'All areas')}${categories.map((c) => opt('category', c.code, c.label, counts.get(c.code) ?? 0))}</ul>
-${pubs.length ? html`<h2>Publisher</h2><ul class="facets">${opt('publisher', '', 'All publishers')}${pubs.map((p) => opt('publisher', p.slug, p.name, Number(p.n)))}</ul>` : ''}
-</aside>
-<div class="results">
-<form method="get" action="/items" class="sort-bar">${['q', 'kind', 'category', 'publisher', 'product'].filter((k) => q[k]).map((k) => html`<input type="hidden" name="${k}" value="${q[k]}">`)}
-<span class="muted">${rows.length ? `${rows.length} item${rows.length === 1 ? '' : 's'}${q.q ? ` for “${q.q}”` : ''}${rows.length > PAGE ? `, showing ${(page - 1) * PAGE + 1}–${(page - 1) * PAGE + shown.length}` : ''}` : ''}</span>
-<label class="sort"><span>Sort</span>${select('sort', [{ value: 'new', label: 'Newest' }, { value: 'popular', label: 'Most downloaded' }, { value: 'name', label: 'Name' }], q.sort || 'new')}</label><button class="btn secondary small">Sort</button></form>
-${shown.length ? cardGrid(shown) : emptyState('Nothing found. Try fewer words, another area or all types.', { ic: 'search', action: html`<a class="btn secondary" href="/items">Clear the filters</a>` })}
-${pager(ctx, { page, more: rows.length > page * PAGE })}</div></div>`,
+      // product versions the live items ask for; an address with another valid version (?product=0.1.0) keeps working
+      const mins = (await db.all("SELECT DISTINCT v.min_product FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.status = 'live' AND v.min_product IS NOT NULL")).map((x) => x.min_product).filter((v) => VERSION_RE.test(v));
+      const askedProduct = str(req.query.product, 40);
+      if (askedProduct && VERSION_RE.test(askedProduct) && !mins.includes(askedProduct)) mins.push(askedProduct);
+      mins.sort(compareVersions);
+      const filters = [
+        { name: 'kind', label: 'Type', options: Object.entries(KINDS).map(([value, label]) => ({ value, label: `${label}s` })) },
+        { name: 'category', label: 'Area', options: categories.map((c) => ({ value: c.code, label: c.label })) },
+        ...(pubs.length ? [{ name: 'publisher', label: 'Publisher', options: pubs.map((p) => ({ value: p.slug, label: p.name })) }] : []),
+        ...(mins.length ? [{ name: 'product', label: 'Works with version', options: mins.map((v) => ({ value: v, label: v })) }] : []),
+      ];
+      const sort = { name: 'sort', label: 'Sort', options: [{ value: 'new', label: 'Newest' }, { value: 'popular', label: 'Most downloaded' }, { value: 'name', label: 'Name' }] };
+      const state = listState(query, { filters, sort });
+      state.q = state.q.slice(0, 100);
+      const f = state.filters;
+
+      const whereFor = ({ skip } = {}) => {
+        const where = ["i.status = 'live'"];
+        const args = [];
+        if (state.q) { where.push('(LOWER(i.name) LIKE ? OR LOWER(i.summary) LIKE ? OR LOWER(i.tags) LIKE ? OR LOWER(i.toolkit_id) LIKE ?)'); const like = `%${state.q.toLowerCase().replace(/[%_\\]/g, '')}%`; args.push(like, like, like, like); }
+        if (f.kind && skip !== 'kind') { where.push('i.kind = ?'); args.push(f.kind); }
+        if (f.category && skip !== 'category') { where.push('i.category = ?'); args.push(f.category); }
+        if (f.publisher) { where.push('p.slug = ?'); args.push(f.publisher); }
+        return { sql: where.join(' AND '), args };
+      };
+      const fits = (i) => !f.product || !i.min_product || compareVersions(i.min_product, f.product) <= 0;
+      const order = { popular: 'i.downloads DESC, i.name', name: 'i.name', new: 'i.updated_at DESC, i.id DESC' }[state.sort];
+      const w = whereFor();
+      let result;
+      if (f.product) {
+        // the version check is in code: fetch the matches (a store holds hundreds, not millions), then cut the page
+        const all = (await db.all(`${ITEM_SELECT} WHERE ${w.sql} ORDER BY ${order} LIMIT 5000`, w.args)).filter(fits);
+        result = applyList(all, { ...state, q: '', filters: {} });
+      } else {
+        const total = Number((await db.get(`SELECT COUNT(*) AS n FROM items i JOIN publishers p ON p.id = i.publisher_id WHERE ${w.sql}`, w.args))?.n ?? 0);
+        const pages = Math.max(1, Math.ceil(total / state.perPage));
+        const page = Math.min(state.page, pages);
+        const rows = total ? await db.all(`${ITEM_SELECT} WHERE ${w.sql} ORDER BY ${order} LIMIT ${state.perPage} OFFSET ${(page - 1) * state.perPage}`, w.args) : [];
+        result = { rows, total, pages, page, from: total ? (page - 1) * state.perPage + 1 : 0, to: Math.min(page * state.perPage, total) };
+      }
+
+      // the grouped list on the left: areas and types, counted under the other choices
+      const countBy = async (col, skip) => {
+        const x = whereFor({ skip });
+        if (f.product) {
+          const all = (await db.all(`SELECT i.${col} AS k, v.min_product FROM items i JOIN publishers p ON p.id = i.publisher_id LEFT JOIN item_versions v ON v.id = i.live_version_id WHERE ${x.sql}`, x.args)).filter(fits);
+          const m = new Map(); for (const r0 of all) m.set(r0.k, (m.get(r0.k) ?? 0) + 1); return m;
+        }
+        return new Map((await db.all(`SELECT i.${col} AS k, COUNT(*) AS n FROM items i JOIN publishers p ON p.id = i.publisher_id WHERE ${x.sql} GROUP BY i.${col}`, x.args)).map((r0) => [r0.k, Number(r0.n)]));
+      };
+      const byArea = await countBy('category', 'category');
+      const byKind = await countBy('kind', 'kind');
+      const groups = [
+        { label: 'Areas', open: true, items: categories.map((c) => ({ label: c.label, count: byArea.get(c.code) ?? 0, href: hrefWith('/items', query, { category: f.category === c.code ? null : c.code }), current: f.category === c.code })) },
+        { label: 'Types', open: true, items: Object.entries(KINDS).map(([v, l]) => ({ label: `${l}s`, count: byKind.get(v) ?? 0, href: hrefWith('/items', query, { kind: f.kind === v ? null : v }), current: f.kind === v })) },
+      ];
+      const heading = f.category ? categories.find((c) => c.code === f.category)?.label ?? 'Browse' : KINDS[f.kind] ? `${KINDS[f.kind]}s` : 'Browse';
+      const total = [...counts.values()].reduce((a, b) => a + b, 0);
+      const body = renderListPage({
+        t: frameWords(ctx), base: '/items', query, eyebrow: 'Templates and toolkits', title: heading,
+        intro: 'Every version is checked automatically and by a reviewer before it appears here. Downloading needs a free account.',
+        badges: [`${total} item${total === 1 ? '' : 's'} in the store`, `${pubs.length} publisher${pubs.length === 1 ? '' : 's'}`],
+        search: { placeholder: 'Search templates and toolkits' }, filters, sort, state, result, groups, groupsLabel: 'Areas and types',
+        columns: [
+          { key: 'name', label: 'Name', width: 36, cls: 'wrap', html: (i) => `<div class="item-row">${i.image_id ? `<img src="/items/${esc(i.slug)}/images/${esc(i.image_id)}" alt="" width="56" height="40" loading="lazy">` : ''}<div><a href="/items/${esc(i.slug)}"><strong>${esc(i.name)}</strong></a>${Number(i.featured) ? ' <span class="badge navy">Featured</span>' : ''}<br><span class="muted">${esc(i.summary)}</span></div></div>` },
+          { key: 'kind', label: 'Type', width: 10, html: (i) => esc(KINDS[i.kind] ?? i.kind) },
+          { key: 'category_label', label: 'Area', width: 12, html: (i) => esc(i.category_label ?? i.category) },
+          { key: 'publisher_name', label: 'Publisher', width: 16, cls: 'wrap', html: (i) => `<a href="/publishers/${esc(i.publisher_slug)}">${esc(i.publisher_name)}</a>` },
+          { key: 'live_version', label: 'Version', width: 10, cls: 'mono', html: (i) => `${esc(i.live_version ?? '')}${i.min_product ? `<br><span class="muted">${esc(worksWith(i.min_product))}</span>` : ''}` },
+          { key: 'downloads', label: 'Downloads', width: 10, cls: 'num' },
+        ],
+        empty: { title: 'Nothing found.', hint: 'Try fewer words, another area or all types.' },
       });
+      render(ctx, { title: heading, wide: true, body: raw(body) });
     });
 
     // ---- item page ----
