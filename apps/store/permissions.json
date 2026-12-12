@@ -1,0 +1,182 @@
+{
+  "roles": [
+    {
+      "code": "member",
+      "name": "Member",
+      "shared": "member",
+      "grants": {
+        "publishers.apply": "all",
+        "items.download": "all"
+      }
+    },
+    {
+      "code": "store_reviewer",
+      "name": "Store reviewer",
+      "shared": "staff",
+      "grants": {
+        "admin.lists": "all",
+        "audit.view": "all",
+        "publishers.review": "all",
+        "publishers.apply": "all",
+        "items.download": "all",
+        "items.review": "all",
+        "catalogue.manage": "all"
+      }
+    },
+    {
+      "code": "admin",
+      "name": "Administrator",
+      "shared": "portal_admin",
+      "grants": {
+        "users.approve": "all",
+        "users.manage": "all",
+        "publishers.apply": "all",
+        "publishers.review": "all",
+        "items.publish": "all",
+        "items.download": "all",
+        "items.review": "all",
+        "catalogue.manage": "all",
+        "admin.settings": "all",
+        "admin.lists": "all",
+        "admin.roles": "all",
+        "admin.modules": "all",
+        "audit.view": "all",
+        "mail.manage": "all",
+        "access.view": "all"
+      }
+    },
+    {
+      "code": "publisher",
+      "name": "Publisher",
+      "shared": "",
+      "grants": {
+        "items.publish": "own"
+      }
+    }
+  ],
+  "permissions": [
+    {
+      "key": "users.approve",
+      "label": "Approve sign-ups and place people in organisations",
+      "group": "People",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "users.manage",
+      "label": "Add, change and switch off people, give roles",
+      "group": "People",
+      "scopes": [
+        "company",
+        "partner",
+        "all"
+      ]
+    },
+    {
+      "key": "catalogue.manage",
+      "label": "Publish the signed template catalogue",
+      "group": "Review",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "items.review",
+      "label": "Review versions and reports",
+      "group": "Review",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "publishers.review",
+      "label": "Approve or refuse publishers",
+      "group": "Review",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "access.view",
+      "label": "See who has access and the permission table",
+      "group": "Setup",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "admin.lists",
+      "label": "Change lists",
+      "group": "Setup",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "admin.modules",
+      "label": "Switch parts on and off",
+      "group": "Setup",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "admin.roles",
+      "label": "Change roles and permissions",
+      "group": "Setup",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "admin.settings",
+      "label": "Change settings",
+      "group": "Setup",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "audit.view",
+      "label": "Read the audit log",
+      "group": "Setup",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "mail.manage",
+      "label": "Change mail texts, see the outbox",
+      "group": "Setup",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "items.download",
+      "label": "Download templates and toolkits",
+      "group": "Store",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "items.publish",
+      "label": "Publish templates and toolkits",
+      "group": "Store",
+      "scopes": [
+        "own",
+        "all"
+      ]
+    },
+    {
+      "key": "publishers.apply",
+      "label": "Apply to publish",
+      "group": "Store",
+      "scopes": [
+        "all"
+      ]
+    }
+  ]
+}

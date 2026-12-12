@@ -521,3 +521,32 @@ test('the menu has an icon on every entry, so the folded rail can be read', asyn
   assert.ok(items.length >= 4);
   for (const it of items) assert.match(it, /<svg class="of-ico"/, `icon for ${it.slice(0, 80)}`);
 });
+
+test('review queue and reports in the page kit: filters, chips, the close form, reviewers only', async () => {
+  await db.insert('publishers', { slug: 'kit-waiting', name: 'Kitqueue Waiting Ltd', status: 'pending', created_at: now() });
+  const item = await db.get("SELECT id FROM items WHERE slug = 'kit-item-3'");
+  await db.insert('item_reports', { item_id: item.id, reason: 'broken', details: 'Kitreport open one', status: 'open', created_at: now() });
+  await db.insert('item_reports', { item_id: item.id, reason: 'other', details: 'Kitreport closed one', status: 'closed', created_at: now(), note: 'done' });
+  const adm = await signedIn('admin@x.test');
+  const q = await (await adm.go('/review?what=publisher')).text();
+  assert.match(q, /class="ok-page-kit"/);
+  assert.match(q, /Kitqueue Waiting Ltd/);
+  assert.match(q, /class="ok-chip">Waiting: Publisher applications<a href="\/review"/, 'the chip removes the filter');
+  assert.match(q, /href="\/review\/reports"/, 'the other review lists on the left');
+  assert.doesNotMatch(q, /style=|<script>/);
+  const open = await (await adm.go('/review/reports?q=kitreport')).text();
+  assert.match(open, /Kitreport open one/);
+  assert.doesNotMatch(open, /Kitreport closed one/, 'open reports by default');
+  assert.match(open, /<input type="hidden" name="show" value="open">/);
+  assert.match(open, /\/review\/reports\/\d+\/close/, 'the close form stays');
+  assert.match(open, /name="_csrf"/);
+  assert.doesNotMatch(open, /style=|<script>/);
+  const all = await (await adm.go('/review/reports?q=kitreport&all=1')).text();
+  assert.match(all, /Kitreport closed one/, 'the old ?all=1 still shows all');
+  const closed = await (await adm.go('/review/reports?q=kitreport&show=closed&reason=other')).text();
+  assert.match(closed, /Kitreport closed one/);
+  assert.match(closed, /class="ok-chip">Reason: Other<a href="\/review\/reports\?q=kitreport&amp;show=closed"/);
+  const o = await signedIn('o@other.test');
+  assert.equal((await o.go('/review')).status, 403);
+  assert.equal((await o.go('/review/reports')).status, 403);
+});
