@@ -12,8 +12,9 @@ import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
 import { has } from '@ooa-portals/portal-core/rbac.mjs';
 import { parseMultipart, storeFiles, dropTemp, sendFile, showSize } from '@ooa-portals/portal-core/files.mjs';
 import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox, heroFull, heroSlim, searchBox, tile, icon, shot, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
-import { KINDS, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
+import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
 import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
+import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
 export { KINDS };
@@ -92,6 +93,26 @@ export const itemsModule = {
     sql: (d) => (d === 'mysql'
       ? ['ALTER TABLE items ADD COLUMN featured TINYINT(1) NOT NULL DEFAULT 0, ADD COLUMN featured_at DATETIME NULL', 'CREATE INDEX ix_items_featured_status ON items (featured, status)']
       : ['ALTER TABLE items ADD COLUMN featured INTEGER NOT NULL DEFAULT 0', 'ALTER TABLE items ADD COLUMN featured_at TEXT', 'CREATE INDEX IF NOT EXISTS ix_items_featured_status ON items (featured, status)']),
+  }, {
+    // category axes (store phase 1, 13 Dec 2026): core, apps, industry, region; an item may carry several codes of each
+    id: '003',
+    tables: [tbl('item_tags', { id: 'id', item_id: 'ref!', axis: 'str:20!', code: 'str:60!' }, { unique: [['item_id', 'axis', 'code']], indexes: [['axis', 'code']] })],
+  }, {
+    // declared needs (store phase 1): the hosts an item calls, the data it reads or changes, where its source is
+    id: '004',
+    sql: (d) => (d === 'mysql'
+      ? ['ALTER TABLE items ADD COLUMN declared_hosts TEXT NULL, ADD COLUMN declared_data TEXT NULL, ADD COLUMN source_url VARCHAR(300) NULL']
+      : ['ALTER TABLE items ADD COLUMN declared_hosts TEXT', 'ALTER TABLE items ADD COLUMN declared_data TEXT', 'ALTER TABLE items ADD COLUMN source_url TEXT']),
+  }, {
+    // risk score and review lane of a version, worked out when it is sent for review (store phase 1)
+    id: '005',
+    sql: (d) => (d === 'mysql'
+      ? ['ALTER TABLE item_versions ADD COLUMN risk_score INTEGER NULL, ADD COLUMN lane VARCHAR(20) NULL, ADD COLUMN risk MEDIUMTEXT NULL']
+      : ['ALTER TABLE item_versions ADD COLUMN risk_score INTEGER', 'ALTER TABLE item_versions ADD COLUMN lane TEXT', 'ALTER TABLE item_versions ADD COLUMN risk TEXT']),
+  }, {
+    // when the nightly check last read a version's file again (store phase 1)
+    id: '006',
+    sql: (d) => [d === 'mysql' ? 'ALTER TABLE item_versions ADD COLUMN scanned_at DATETIME NULL' : 'ALTER TABLE item_versions ADD COLUMN scanned_at TEXT'],
   }],
   permissions: [
     { key: 'items.download', label: 'Download templates and toolkits', group: 'Store' },
@@ -111,6 +132,29 @@ export const itemsModule = {
       items: ['Finance', 'Human resources', 'Sales', 'Customer service', 'IT', 'Operations', 'Documents', 'Other'].map((l) => ({ code: slugify(l), label: l })),
     },
     {
+      name: 'store_core', label: 'Store categories: core', help: 'What an item works with in every company. Items may have several.',
+      items: ['Excel', 'E-mail', 'Files and folders', 'PDF', 'Data and databases', 'AI', 'Web browser', 'Desktop apps'].map((l) => ({ code: slugify(l), label: l })),
+    },
+    {
+      name: 'store_apps', label: 'Store categories: apps', help: 'Business apps an item connects to. Items may have several.',
+      items: ['ERP', 'CRM', 'Microsoft 365', 'Google Workspace', 'Tally', 'Zoho', 'ServiceNow'].map((l) => ({ code: slugify(l), label: l })),
+    },
+    {
+      name: 'store_industries', label: 'Store categories: industry', help: 'Industries an item is made for. Items may have several or none.',
+      items: ['Banking and insurance', 'Manufacturing', 'Healthcare', 'Retail', 'Logistics', 'Public sector'].map((l) => ({ code: slugify(l), label: l })),
+    },
+    {
+      name: 'store_regions', label: 'Store categories: region and law', help: 'Rules of one country or region an item follows.',
+      items: ['India: GST e-invoice', 'India: e-way bill', 'Gulf: VAT', 'Arabic documents'].map((l) => ({ code: slugify(l), label: l })),
+    },
+    {
+      name: 'store_risky_actions', label: 'Risky steps (patterns)', help: 'Each label is a pattern of action names; * matches anything (ooa.file/delete*). A template with a matching step gets a higher risk score.',
+      items: [
+        ['delete', '*/delete*'], ['remove', '*/remove*'], ['run-code', 'ooa.coded/*'], ['javascript', '*/*javascript*'], ['execute', '*/execute*'],
+        ['command', '*/*command'], ['send', '*/send*'], ['web-calls', 'ooa.rest/*'], ['credentials', 'ooa.credential_manager/*'],
+      ].map(([code, label]) => ({ code, label })),
+    },
+    {
       name: 'store_licences', label: 'Licences for items',
       items: [
         { code: 'free-change', label: 'Free to use and change' },
@@ -128,10 +172,24 @@ export const itemsModule = {
     { href: '/items?kind=toolkit', label: 'Toolkits', group: 'Browse', public: true, order: 12, icon: 'box' },
     ...(ctx.user && (has(ctx.user, 'publishers.apply') || has(ctx.user, 'items.publish')) ? [{ href: '/publish', label: 'Publish', group: 'My items', order: 20, icon: 'upload' }] : []),
   ],
-  setupLinks: () => [{ group: 'Store', href: '/admin/lists', label: 'Categories and licences (Lists)', perm: 'admin.lists' }],
+  setupLinks: () => [{ group: 'Store', href: '/admin/lists', label: 'Categories (area, core, apps, industry, region) and licences (Lists)', perm: 'admin.lists' }],
   routes(r, S) {
     const db = S.db;
     const lists = async () => ({ categories: await S.lists.items('store_categories'), licences: await S.lists.items('store_licences') });
+    /** Every axis with its codes: [{ axis, label, help, items: [{ code, label }] }]. */
+    const axes = async () => Promise.all(AXES.map(async (a) => ({ ...a, items: await S.lists.items(a.list) })));
+    /** The codes an item carries, by axis: { core: Set, ... } */
+    const tagsOf = async (itemId) => {
+      const out = Object.fromEntries(AXES.map((a) => [a.axis, new Set()]));
+      for (const t of await db.all('SELECT axis, code FROM item_tags WHERE item_id = ?', [itemId])) out[t.axis]?.add(t.code);
+      return out;
+    };
+    /** The ticked codes of a listing form, only codes the lists hold. */
+    const readTags = async (body) => (await axes()).flatMap((a) => a.items.filter((c) => body[`ax_${a.axis}_${c.code}`] === 'on').map((c) => ({ axis: a.axis, code: c.code })));
+    const saveTags = async (itemId, tags) => {
+      await db.run('DELETE FROM item_tags WHERE item_id = ?', [itemId]);
+      for (const t of tags) await db.insert('item_tags', { item_id: itemId, ...t });
+    };
 
     // ---- home and browse ----
     const areaCounts = async () => new Map((await db.all("SELECT category, COUNT(*) AS n FROM items WHERE status = 'live' GROUP BY category")).map((c) => [c.category, Number(c.n)]));
@@ -169,6 +227,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
       const { categories } = await lists();
       const counts = await areaCounts();
+      const used = new Set((await db.all("SELECT DISTINCT t.axis, t.code FROM item_tags t JOIN items i ON i.id = t.item_id WHERE i.status = 'live'")).map((t) => `${t.axis}:${t.code}`));
       const pubs = await db.all("SELECT p.slug, p.name, COUNT(i.id) AS n FROM publishers p JOIN items i ON i.publisher_id = p.id AND i.status = 'live' WHERE p.status = 'approved' GROUP BY p.slug, p.name ORDER BY p.name");
       // product versions the live items ask for; an address with another valid version (?product=0.1.0) keeps working
       const mins = (await db.all("SELECT DISTINCT v.min_product FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.status = 'live' AND v.min_product IS NOT NULL")).map((x) => x.min_product).filter((v) => VERSION_RE.test(v));
@@ -178,6 +237,8 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const filters = [
         { name: 'kind', label: 'Type', options: Object.entries(KINDS).map(([value, label]) => ({ value, label: `${label}s` })) },
         { name: 'category', label: 'Area', options: categories.map((c) => ({ value: c.code, label: c.label })) },
+        // an axis shows as a filter once a live item carries one of its codes
+        ...(await axes()).map((a) => ({ name: a.axis, label: a.label, options: a.items.filter((c) => used.has(`${a.axis}:${c.code}`)).map((c) => ({ value: c.code, label: c.label })) })).filter((x) => x.options.length),
         ...(pubs.length ? [{ name: 'publisher', label: 'Publisher', options: pubs.map((p) => ({ value: p.slug, label: p.name })) }] : []),
         ...(mins.length ? [{ name: 'product', label: 'Works with version', options: mins.map((v) => ({ value: v, label: v })) }] : []),
       ];
@@ -193,6 +254,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
         if (f.kind && skip !== 'kind') { where.push('i.kind = ?'); args.push(f.kind); }
         if (f.category && skip !== 'category') { where.push('i.category = ?'); args.push(f.category); }
         if (f.publisher) { where.push('p.slug = ?'); args.push(f.publisher); }
+        for (const a of AXES) if (f[a.axis]) { where.push('EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.axis = ? AND t.code = ?)'); args.push(a.axis, f[a.axis]); }
         return { sql: where.join(' AND '), args };
       };
       const fits = (i) => !f.product || !i.min_product || compareVersions(i.min_product, f.product) <= 0;
@@ -262,13 +324,15 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const licence = await S.lists.label('store_licences', item.licence);
       const support = /^https:/.test(item.support) ? html`<a href="${item.support}" rel="noopener nofollow">${item.support}</a>` : html`<a href="mailto:${item.support}">${item.support}</a>`;
       const area = item.category_label ?? item.category;
+      const tags = await tagsOf(item.id);
+      const tagRows = (await axes()).map((a) => ({ ...a, chosen: a.items.filter((c) => tags[a.axis].has(c.code)) })).filter((a) => a.chosen.length);
       const download = live && item.status === 'live' ? `/items/${item.slug}/versions/${live.version}/download` : null;
       render(ctx, {
         title: item.name, wide: true,
         hero: heroSlim({
           crumbs: [['/', 'Store'], [`/items?kind=${item.kind}`, `${KINDS[item.kind]}s`], [`/items?category=${item.category}`, area], item.name],
           title: item.name, lead: item.summary,
-          meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? verified() : ''}
+          meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? verified(pub.tier) : ''}
 <span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>
 ${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${item.status !== 'live' ? badge(item.status, 'warn') : ''}`,
           actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
@@ -291,10 +355,14 @@ ${images.length ? html`<div class="gallery">${images.map((im) => html`<figure><a
 ${live ? html`<dt>File size</dt><dd>${showSize(Number(live.size))}</dd><dt>SHA-256</dt><dd class="mono small">${live.sha256}</dd>` : ''}
 <dt>Updated</dt><dd>${when(ctx, item.updated_at)}</dd>
 <dt>Works with</dt><dd>${live?.min_product ? `${live.min_product} or later` : 'Any version'}</dd>
+<dt>Calls</dt><dd>${item.declared_hosts ? html`<span class="mono small">${parseHosts(item.declared_hosts).join(', ')}</span>` : 'No outside hosts'}</dd>
+${item.declared_data ? html`<dt>Data it uses</dt><dd>${item.declared_data}</dd>` : ''}
+${item.source_url ? html`<dt>Source code</dt><dd><a href="${item.source_url}" rel="noopener nofollow">${item.source_url}</a></dd>` : ''}
 <dt>Licence</dt><dd>${licence}${item.licence_text ? html`<div class="pre small">${item.licence_text}</div>` : ''}</dd>
 ${item.kind === 'toolkit' && item.toolkit_id ? html`<dt>Toolkit id</dt><dd class="mono">${item.toolkit_id}</dd>` : ''}
 ${manifest?.agents ? html`<dt>Agents</dt><dd>${manifest.agents.length}</dd>` : ''}
 ${manifest?.toolkits?.length ? html`<dt>Needs toolkits</dt><dd class="mono small">${manifest.toolkits.join(', ')}</dd>` : ''}
+${tagRows.map((a) => html`<dt>${a.label}</dt><dd>${a.chosen.map((c, n) => html`${n ? ', ' : ''}<a href="/items?${a.axis}=${c.code}">${c.label}</a>`)}</dd>`)}
 ${item.tags ? html`<dt>Tags</dt><dd>${item.tags}</dd>` : ''}
 <dt>Support</dt><dd>${support}</dd>
 ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener nofollow">${item.homepage}</a></dd>` : ''}
@@ -305,7 +373,8 @@ ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener
 <p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">No version to download.</p>`}
 <dl class="kv"><dt>Publisher</dt><dd><a href="/publishers/${pub.slug}">${pub.name}</a></dd><dt>Version</dt><dd>${live?.version ?? '—'}</dd><dt>Support</dt><dd>${support}</dd></dl>
 ${ctx.user && item.status === 'live' ? html`<p class="small"><a href="/items/${item.slug}/report">Report this item</a></p>` : ''}</section>
-<section class="card"><h2>${pub.name}</h2>${pub.status === 'approved' ? html`<p>${verified()}</p>` : ''}${pub.about ? html`<p class="muted small">${pub.about.slice(0, 220)}${pub.about.length > 220 ? '…' : ''}</p>` : ''}<p><a href="/publishers/${pub.slug}">All items of this publisher ${glyph('arrow')}</a></p></section>
+${await trustCard(ctx, item, pub, live)}
+<section class="card"><h2>${pub.name}</h2>${pub.status === 'approved' ? html`<p>${verified(pub.tier)}</p>` : ''}${pub.about ? html`<p class="muted small">${pub.about.slice(0, 220)}${pub.about.length > 220 ? '…' : ''}</p>` : ''}<p><a href="/publishers/${pub.slug}">All items of this publisher ${glyph('arrow')}</a></p></section>
 ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Featured</h2><p class="muted small">${Number(item.featured) ? 'Shown in the Featured row of the store home.' : 'Not in the Featured row.'}</p>${form(ctx, `/review/items/${item.id}/feature`, button(Number(item.featured) ? 'Take out of Featured' : 'Feature on the home page', { kind: 'secondary', name: 'on', value: Number(item.featured) ? '0' : '1' }))}</section>` : ''}
 </aside></div>`,
       });
@@ -391,19 +460,23 @@ ${field('What you will publish', textarea('about', '', { rows: 4, max: 4000 }))}
       if (!p || !KINDS[kind]) return notFound(ctx);
       if (!(await canPublishFor(ctx, p.id))) return forbidden(ctx);
       const back = `/publish/new/${p.slug}/${kind}`;
-      const { values, problem } = await readListing(req.body, kind, p);
+      const { values, tags, problem } = await readListing(req.body, kind, p);
       if (problem) return ctx.redirect(back, problem, 'error');
       const slug = str(req.body.slug, 60).toLowerCase() || slugify(values.name);
       if (!SLUG_RE.test(slug)) return ctx.redirect(back, 'The address name needs 2-60 lower-case letters, digits and -.', 'error');
       if (await db.get('SELECT id FROM items WHERE slug = ?', [slug])) return ctx.redirect(back, `The address name "${slug}" is taken. Choose another.`, 'error');
       if (kind === 'toolkit' && await db.get('SELECT id FROM items WHERE toolkit_id = ?', [values.toolkit_id])) return ctx.redirect(back, `Toolkit ${values.toolkit_id} already has an item; add a version to it instead.`, 'error');
       const id = await db.insert('items', { ...values, slug, kind, publisher_id: p.id, status: 'draft', downloads: 0, created_by: ctx.user.id, created_at: now(), updated_at: now() });
+      await saveTags(id, tags);
       await ctx.audit('item.create', 'item', id, { slug, kind });
       await ctx.redirect(`/items/${slug}/edit`, 'Item made. Next: upload the first version.');
     });
 
     async function listingForm(ctx, action, it, p) {
       const { categories, licences } = await lists();
+      const chosen = it.id ? await tagsOf(it.id) : Object.fromEntries(AXES.map((a) => [a.axis, new Set()]));
+      const axisBoxes = (await axes()).filter((a) => a.items.length).map((a) => html`<fieldset class="axis"><legend>${a.label} <span class="muted small">${a.help}</span></legend>
+${a.items.map((c) => checkbox(`ax_${a.axis}_${c.code}`, chosen[a.axis].has(c.code), c.label))}</fieldset>`);
       return form(ctx, action, html`<div class="cols"><div>
 ${field('Name', input('name', it.name, { required: true, max: 120 }))}
 ${it.id ? '' : field('Address name', input('slug', '', { max: 60, placeholder: 'empty: made from the name' }), 'Part of the address: /items/<name>. Cannot change later.')}
@@ -411,13 +484,21 @@ ${field('In one sentence', input('summary', it.summary, { required: true, max: 3
 ${field('Description', textarea('description', it.description, { rows: 10, max: 20000 }), 'What it does, what it needs (toolkits, credentials, files), how to set it up. Plain text; https links work.')}
 </div><div>
 ${it.kind === 'toolkit' ? field('Toolkit id', input('toolkit_id', it.toolkit_id, { required: true, max: 120, placeholder: `${p.slug}.something` }), 'As in the toolkit class (@OoaPackage id). The product checks it on install.') : ''}
-${field('Category', select('category', categories.map((c) => ({ value: c.code, label: c.label })), it.category))}
+${field('Area', select('category', categories.map((c) => ({ value: c.code, label: c.label })), it.category), 'The business function it serves.')}
+${axisBoxes}
 ${field('Tags', input('tags', it.tags, { max: 300, placeholder: 'invoices, excel, sap' }))}
 ${field('Licence', select('licence', licences.map((l) => ({ value: l.code, label: l.label })), it.licence))}
 ${field('Licence terms (when Other)', textarea('licence_text', it.licence_text, { rows: 3, max: 4000 }))}
 ${field('Support', input('support', it.support, { required: true, max: 300, placeholder: 'https:// or an e-mail address' }), 'Where users get help with this item.')}
 ${field('More information', input('homepage', it.homepage, { max: 300, placeholder: 'https://' }))}
-</div></div><p>${button('Save')}</p>`);
+</div></div>
+<fieldset class="axis"><legend>What it needs <span class="muted small">Checked against the file; reviewers and buyers see it</span></legend><div class="cols"><div>
+${field('Hosts it calls', textarea('declared_hosts', it.declared_hosts, { rows: 3, max: 2000, placeholder: 'api.acme.com\n*.sharepoint.com' }), 'One per line. Every web address in the file must be on this list, or the version cannot be sent for review. *.name covers its sub-domains.')}
+</div><div>
+${field('Data it reads or changes', textarea('declared_data', it.declared_data, { rows: 3, max: 2000, placeholder: 'Reads invoices (PDF) from a mail box; writes rows to an Excel file.' }))}
+${field('Source code', input('source_url', it.source_url, { max: 300, placeholder: 'https:// repository or tag' }), 'Needed for the Deep review lane and to use the Fast lane. Reviewers may build from it.')}
+</div></div></fieldset>
+<p>${button('Save')}</p>`);
     }
     async function readListing(body, kind, p) {
       const { categories, licences } = await lists();
@@ -427,13 +508,53 @@ ${field('More information', input('homepage', it.homepage, { max: 300, placehold
         tags: str(body.tags, 300).toLowerCase() || null, licence: licences.some((l) => l.code === body.licence) ? body.licence : 'free-change',
         licence_text: str(body.licence_text, 4000) || null, support: str(body.support, 300), homepage: str(body.homepage, 300) || null,
         toolkit_id: kind === 'toolkit' ? str(body.toolkit_id, 120) : null,
+        declared_hosts: parseHosts(str(body.declared_hosts, 2000)).join('\n') || null, declared_data: str(body.declared_data, 2000) || null, source_url: str(body.source_url, 300) || null,
       };
+      const badHost = parseHosts(v.declared_hosts).find((h) => !HOST_OK.test(h));
+      if (badHost) return { problem: `"${badHost}" is not a host name (like api.acme.com or *.acme.com).` };
+      if (!urlOk(v.source_url)) return { problem: 'Source code must be an https:// address.' };
       if (!v.name || !v.summary) return { problem: 'Give a name and a one-sentence summary.' };
       if (!supportOk(v.support)) return { problem: 'Support must be an https:// address or an e-mail address.' };
       if (!urlOk(v.homepage)) return { problem: 'More information must be an https:// address.' };
       if (v.licence === 'other' && !v.licence_text) return { problem: 'Give the licence terms, or choose a licence from the list.' };
       if (kind === 'toolkit' && !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(v.toolkit_id ?? '')) return { problem: `The toolkit id looks like ${p.slug}.name (lower-case, with a dot).` };
-      return { values: v };
+      return { values: v, tags: await readTags(body) };
+    }
+
+    /** The risk of a version being sent: lib/trust.mjs assessRisk on what the store knows of it. */
+    async function riskOf(item, p, v) {
+      const man = JSON.parse(v.manifest || '{}');
+      const patterns = (await S.lists.items('store_risky_actions')).map((x) => x.label);
+      const approved = (await db.all("SELECT version, manifest FROM item_versions WHERE item_id = ? AND status = 'approved'", [item.id])).sort((a, b) => compareVersions(b.version, a.version));
+      const before = new Set(JSON.parse(approved[0]?.manifest || '{}').hosts ?? []);
+      return assessRisk({
+        tier: p.tier, kind: item.kind, warnings: checkResults(v.checks).filter((c) => c.level === 'warning').length,
+        undeclared: undeclaredHosts(man.hosts, parseHosts(item.declared_hosts)), risky: riskyActions(man.actions ?? [], patterns),
+        source: Boolean(item.source_url), hasApproved: approved.length > 0, newHosts: (man.hosts ?? []).some((h) => !before.has(h)),
+      });
+    }
+
+    /** The trust card: what the store knows about the current version, like a label on a food packet. */
+    async function trustCard(ctx, item, pub, live) {
+      if (!live) return '';
+      const man = JSON.parse(live.manifest || '{}');
+      const checks = checkResults(live.checks);
+      const warnings = checks.filter((c) => c.level === 'warning').length;
+      // the reviews are kept by the review module; an installation without it shows none
+      const reviews = await db.all("SELECT DISTINCT kind FROM version_reviews WHERE version_id = ? AND verdict = 'pass'", [live.id]).catch(() => []);
+      const kinds = Object.keys(REVIEWS).filter((k) => reviews.some((r) => r.kind === k));
+      const risky = riskyActions(man.actions ?? [], (await S.lists.items('store_risky_actions')).map((x) => x.label));
+      const hosts = parseHosts(item.declared_hosts);
+      const line = (ok, label, text) => html`<li class="${ok ? 't-ok' : 't-warn'}">${glyph(ok ? 'check' : 'alert')}<span><strong>${label}</strong> ${text}</span></li>`;
+      return html`<section class="card trust" aria-labelledby="trust"><h2 id="trust">Trust card</h2><p class="muted small">Version ${live.version}${live.lane ? html` · ${LANES[live.lane]?.label} review lane` : ''}</p><ul>
+${line(pub.status === 'approved', 'Publisher:', `${tierLabel(pub.tier)}${pub.status === 'approved' ? '' : ' (not approved)'}`)}
+${line(!checks.some((c) => c.level === 'error'), 'Automatic checks:', warnings ? `passed, ${warnings} point${warnings === 1 ? '' : 's'} a reviewer looked at` : 'passed')}
+${line(kinds.length > 0 || !live.lane, 'Reviewed:', kinds.length ? kinds.map((k) => REVIEWS[k].label.replace(' review', '').toLowerCase()).join(', ') : 'by a store reviewer')}
+${line(true, 'Calls:', hosts.length ? hosts.join(', ') : 'no outside hosts')}
+${item.kind === 'template' ? line(!risky.length, 'Risky steps:', risky.length ? `${risky.length} (${risky.slice(0, 3).join(', ')}${risky.length > 3 ? ', …' : ''})` : 'none') : line(true, 'Signed:', `by ${pub.slug}, checked by the store and again by the product`)}
+${line(Boolean(item.source_url), 'Source code:', item.source_url ? 'given to the reviewers' : 'not given')}
+${line(true, 'Last scanned:', when(ctx, live.scanned_at ?? live.decided_at))}
+</ul></section>`;
     }
 
     // ---- manage an item ----
@@ -461,7 +582,7 @@ ${item.status === 'withdrawn' ? html`<p class="flash warn">Withdrawn${item.withd
 <section class="card"><h2>Versions</h2>
 ${table(versions, [
   { label: 'Version', cell: (v) => v.version },
-  { label: 'State', cell: (v) => badge(v.status.replace('_', ' '), v.status === 'approved' ? 'ok' : v.status === 'refused' ? 'bad' : 'warn') },
+  { label: 'State', cell: (v) => html`${badge(v.status.replace('_', ' '), v.status === 'approved' ? 'ok' : v.status === 'refused' ? 'bad' : 'warn')}${v.lane ? html` <span class="muted small">${LANES[v.lane]?.label} lane</span>` : ''}` },
   { label: 'Checks', cell: (v) => html`<details><summary>${errorsIn(v.checks) ? `${errorsIn(v.checks)} error(s)` : 'Passed'}</summary>${showChecks(v.checks)}</details>` },
   { label: 'File', cell: (v) => html`<a href="/items/${item.slug}/versions/${v.version}/download">${v.file_name}</a> <span class="muted">${showSize(Number(v.size))}</span>` },
   { label: 'Note', cell: (v) => html`<span class="muted">${v.decision_note ?? ''}</span>` },
@@ -489,12 +610,13 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (miss) return notFound(ctx);
       if (deny) return forbidden(ctx);
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
-      const { values, problem } = await readListing(req.body, item.kind, p);
+      const { values, tags, problem } = await readListing(req.body, item.kind, p);
       if (problem) return ctx.redirect(`/items/${item.slug}/edit`, problem, 'error');
       if (item.kind === 'toolkit' && values.toolkit_id !== item.toolkit_id && await db.get('SELECT id FROM items WHERE toolkit_id = ? AND id <> ?', [values.toolkit_id, item.id])) {
         return ctx.redirect(`/items/${item.slug}/edit`, `Toolkit ${values.toolkit_id} already has an item.`, 'error');
       }
       await db.update('items', item.id, { ...values, updated_at: now() });
+      await saveTags(item.id, tags);
       await ctx.audit('item.update', 'item', item.id);
       await ctx.redirect(`/items/${item.slug}/edit`, 'Saved.');
     });
@@ -521,6 +643,8 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       const checked = item.kind === 'toolkit' ? checkToolkit(buf, p) : checkTemplate(buf);
       const approvedNewer = (await db.all("SELECT version FROM item_versions WHERE item_id = ? AND status = 'approved'", [item.id])).some((v) => compareVersions(v.version, version) >= 0);
       if (approvedNewer) checked.results.push({ level: 'warning', text: 'An approved version has the same or a higher number; this one will not become the current version.' });
+      const notDeclared = undeclaredHosts(checked.manifest?.hosts, parseHosts(item.declared_hosts));
+      if (notDeclared.length) checked.results.push({ level: 'warning', text: `Not on the listing's "Hosts it calls": ${notDeclared.join(', ')}. Add them to the listing before sending it for review.` });
       const { kept, problems } = await storeFiles(S, [f], ctx.user.id);
       if (!kept.length) return ctx.redirect(back, problems.join(' ') || 'The file was refused.', 'error');
       const id = await db.insert('item_versions', {
@@ -542,13 +666,17 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (!v) return notFound(ctx);
       if (errorsIn(v.checks)) return ctx.redirect(`/items/${item.slug}/edit`, 'This version has errors and cannot be sent for review.', 'error');
       if (item.status === 'withdrawn') return ctx.redirect(`/items/${item.slug}/edit`, 'The item is withdrawn.', 'error');
-      await db.update('item_versions', v.id, { status: 'in_review', submitted_at: now() });
+      const notDeclared = undeclaredHosts(JSON.parse(v.manifest || '{}').hosts, parseHosts(item.declared_hosts));
+      if (notDeclared.length) return ctx.redirect(`/items/${item.slug}/edit`, `Declare every host the file calls first (Listing, "Hosts it calls"): ${notDeclared.join(', ')}.`, 'error');
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
+      const risk = await riskOf(item, p, v);
+      if (risk.lane === 'deep' && !item.source_url) return ctx.redirect(`/items/${item.slug}/edit`, `This version takes the Deep review lane (risk ${risk.score}), which needs the source code: add it to the listing ("Source code"), then send it again.`, 'error');
+      await db.update('item_versions', v.id, { status: 'in_review', submitted_at: now(), risk_score: risk.score, lane: risk.lane, risk: risk.reasons });
       for (const rv of await reviewers(db, 'items.review')) {
         await S.mail.queue({ to: rv.email, template: 'version.submitted', locale: rv.locale, vars: { publisher: p.name, item: item.name, version: v.version, kind: KINDS[item.kind], id: v.id } });
       }
-      await ctx.audit('version.submit', 'item', item.id, { version: v.version });
-      await ctx.redirect(`/items/${item.slug}/edit`, `Version ${v.version} sent for review. You get an e-mail with the outcome.`);
+      await ctx.audit('version.submit', 'item', item.id, { version: v.version, lane: risk.lane, risk: risk.score });
+      await ctx.redirect(`/items/${item.slug}/edit`, `Version ${v.version} sent for review (${LANES[risk.lane].label} lane). You get an e-mail with the outcome.`);
     });
     r.post('/items/:slug/versions/:id/delete', need('items.publish'), async (req, res) => {
       const ctx = req.ctx;
@@ -605,7 +733,7 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       await ctx.audit('item.withdraw', 'item', item.id, { reason, by: 'publisher' });
       await ctx.redirect(`/items/${item.slug}/edit`, 'Withdrawn.');
     });
-    // checkbox and raw are kept for pages that other modules render with these helpers
-    void checkbox; void raw;
+    // raw is kept for pages that other modules render with these helpers
+    void raw;
   },
 };

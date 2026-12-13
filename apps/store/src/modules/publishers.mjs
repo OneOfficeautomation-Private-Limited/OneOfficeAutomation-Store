@@ -1,7 +1,7 @@
 // Publishers: who may publish (D19, 3 Dec 2026: ONEOFFICEAUTOMATION staff, and partners a reviewer approves). A signed-in
 // person applies for a publisher name; a reviewer approves or refuses it. The publisher's members manage its items; its
 // public key (from `ooa toolkit keygen`) checks the signature of every toolkit it uploads.
-import { html, field, textBlock, esc, raw } from '@ooa-portals/portal-core/html.mjs';
+import { html, field, select, textBlock, esc, raw } from '@ooa-portals/portal-core/html.mjs';
 import { listState, applyList, hrefWith, renderListPage } from '@ooa-portals/portal-frame/kit.mjs';
 import { frameWords } from '@ooa-portals/portal-core/frame.mjs';
 import { render, need, str, int, notFound, forbidden } from '@ooa-portals/portal-core/app.mjs';
@@ -12,6 +12,7 @@ import { form, input, button, textarea, table, when, badge, heroSlim, emptyState
 import { cardGrid, verified } from '../lib/cards.mjs';
 import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
 import { publicKeyOf, keyFingerprint } from '../lib/checks.mjs';
+import { TIERS, openTiers, tierLabel, DEFAULT_OPEN_TIERS } from '../lib/trust.mjs';
 
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,59}$/;
 export const slugify = (s) => String(s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
@@ -54,17 +55,30 @@ export const publishersModule = {
       }, { unique: [['slug']], indexes: [['status']] }),
       tbl('publisher_members', { id: 'id', publisher_id: 'ref!', user_id: 'ref!', owner: 'bool!', created_at: 'time!' }, { unique: [['publisher_id', 'user_id']], indexes: [['user_id']] }),
     ],
+  }, {
+    // publisher tiers (store phase 1, 13 Dec 2026): who is behind a publisher. Publishers approved before: certified
+    // partners, except ONEOFFICEAUTOMATION's own publisher id, which is first party.
+    id: '002',
+    sql: (d) => [
+      d === 'mysql' ? 'ALTER TABLE publishers ADD COLUMN tier VARCHAR(30) NULL' : 'ALTER TABLE publishers ADD COLUMN tier TEXT',
+      "UPDATE publishers SET tier = 'certified-partner' WHERE status = 'approved'",
+      "UPDATE publishers SET tier = 'first-party' WHERE status = 'approved' AND slug IN ('oneofficeautomation', 'ooa')",
+    ],
   }],
   permissions: [
     { key: 'publishers.apply', label: 'Apply to publish', group: 'Store' },
     { key: 'publishers.review', label: 'Approve or refuse publishers', group: 'Review' },
+    { key: 'publishers.tier', label: "Change a publisher's tier", group: 'Review' },
     { key: 'items.publish', label: 'Publish templates and toolkits', group: 'Store', scopes: ['own', 'all'] },
   ],
   roles: [
-    { code: 'admin', grants: { 'publishers.apply': 'all', 'publishers.review': 'all', 'items.publish': 'all' } },
+    { code: 'admin', grants: { 'publishers.apply': 'all', 'publishers.review': 'all', 'publishers.tier': 'all', 'items.publish': 'all' } },
     { code: 'store_reviewer', name: 'Store reviewer', audience: 'staff', shared: 'staff', description: 'Reviews publishers, new versions and reports; signs off the catalogue.', grants: { 'publishers.review': 'all', 'publishers.apply': 'all' } },
     { code: 'member', name: 'Member', audience: 'member', shared: 'member', description: 'Everyone with an account: downloads, reports, may apply to publish.', grants: { 'publishers.apply': 'all' } },
     { code: 'publisher', name: 'Publisher', audience: 'member', description: "Publishes for the publishers they belong to.", grants: { 'items.publish': 'own' } },
+  ],
+  settings: [
+    { key: 'store.open_tiers', value: DEFAULT_OPEN_TIERS, label: `Publisher tiers open now (codes, comma-separated: ${Object.keys(TIERS).join(', ')})`, group: 'Store', type: 'text' },
   ],
   templates: [
     { key: 'publisher.applied', label: 'Publisher application (to reviewers)', subject: 'Publisher waiting: {{publisher}}', body: '{{name}} <{{email}}> applied to publish as "{{publisher}}" ({{slug}}).\n\n{{about}}\n\nApprove or refuse: {{site}}/review/publishers/{{id}}\n' },
@@ -74,7 +88,7 @@ export const publishersModule = {
   setupLinks: () => [{ group: 'Store', href: '/review/publishers', label: 'Publishers', perm: 'publishers.review' }],
   async seed(S) {
     if (!(await S.db.get("SELECT id FROM publishers WHERE slug = 'oneofficeautomation'"))) {
-      await S.db.insert('publishers', { slug: 'oneofficeautomation', name: 'ONEOFFICEAUTOMATION', website: 'https://oneofficeautomation.com', about: 'Templates and toolkits made by ONEOFFICEAUTOMATION.', status: 'approved', created_at: now(), decided_at: now() });
+      await S.db.insert('publishers', { slug: 'oneofficeautomation', name: 'ONEOFFICEAUTOMATION', website: 'https://oneofficeautomation.com', about: 'Templates and toolkits made by ONEOFFICEAUTOMATION.', status: 'approved', tier: 'first-party', created_at: now(), decided_at: now() });
     }
   },
   routes(r, S) {
@@ -95,7 +109,7 @@ export const publishersModule = {
         title: p.name, wide: true,
         hero: heroSlim({
           crumbs: [['/', 'Store'], ['/items', 'Browse'], p.name], title: p.name,
-          meta: html`${p.status === 'approved' ? verified() : badge(p.status, 'warn')}<span class="mono">${p.slug}</span>
+          meta: html`${p.status === 'approved' ? verified(p.tier) : badge(p.status, 'warn')}<span class="mono">${p.slug}</span>
 ${p.website ? html`<a href="${p.website}" rel="noopener nofollow ugc">${p.website.replace(/^https:\/\//, '').replace(/\/$/, '')} ${glyph('external')}</a>` : ''}<span>${items.length} item${items.length === 1 ? '' : 's'}</span>`,
           actions: mine ? html`<a class="btn on-navy" href="/publishers/${p.slug}/manage">Manage</a>` : '',
         }),
@@ -104,7 +118,7 @@ ${p.about ? html`<section aria-labelledby="about"><h2 id="about">About</h2><div 
 <section class="${p.about ? 'section' : ''}" aria-labelledby="items"><h2 id="items">Items</h2>${items.length ? cardGrid(items) : emptyState('Nothing published yet.', { ic: 'layers' })}</section>
 </div><aside class="side">
 <section class="card"><h2>Publisher</h2><dl class="kv"><dt>Id</dt><dd class="mono">${p.slug}</dd>${p.website ? html`<dt>Website</dt><dd><a href="${p.website}" rel="noopener nofollow ugc">${p.website}</a></dd>` : ''}
-<dt>Status</dt><dd>${p.status === 'approved' ? 'Approved by a store reviewer' : p.status}</dd></dl></section>
+<dt>Tier</dt><dd>${p.status === 'approved' ? tierLabel(p.tier) : '—'}</dd><dt>Status</dt><dd>${p.status === 'approved' ? 'Approved by a store reviewer' : p.status}</dd></dl></section>
 ${p.public_key ? html`<section class="card"><h2>Toolkit signing key</h2><p class="small">Toolkits from this publisher are signed with this key. To install them, an administrator adds it once under <strong>Toolkits &gt; Publishers</strong> in One CommandCenter.</p>
 <p class="mono small">${p.public_key}</p><p class="small">Fingerprint <span class="mono">${keyFingerprint(p.public_key)}</span></p><p><a class="btn secondary small" href="/publishers/${p.slug}/key.pub">Download ${p.slug}.pub</a></p></section>` : ''}
 </aside></div>`,
@@ -241,12 +255,16 @@ ${field('Toolkit signing key', textarea('public_key', p.public_key, { rows: 2, m
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [int(req.params.id)]);
       if (!p) return notFound(ctx);
       const by = p.created_by ? await db.get('SELECT * FROM users WHERE id = ?', [p.created_by]) : null;
+      const open = openTiers(await S.settings.get('store.open_tiers'));
+      const tierChoice = (cur) => select('tier', open.map((t) => ({ value: t, label: tierLabel(t) })), open.includes(cur) ? cur : open.at(-1));
       render(ctx, {
         title: p.name,
         body: html`<h1>${p.name}</h1><dl class="kv"><dt>Publisher id</dt><dd class="mono">${p.slug}</dd><dt>State</dt><dd>${p.status}</dd>
 <dt>Asked by</dt><dd>${by ? html`${by.name} · ${by.email}` : '—'}</dd><dt>Website</dt><dd>${p.website ? html`<a href="${p.website}" rel="noopener nofollow">${p.website}</a>` : '—'}</dd>
-<dt>About</dt><dd>${p.about ? textBlock(p.about) : '—'}</dd>${p.decision_note ? html`<dt>Note</dt><dd>${p.decision_note}</dd>` : ''}</dl>
-${form(ctx, `/review/publishers/${p.id}`, html`${field('Note (sent to the applicant when refused)', input('note', '', { max: 1000 }))}
+<dt>About</dt><dd>${p.about ? textBlock(p.about) : '—'}</dd><dt>Tier</dt><dd>${p.status === 'approved' ? tierLabel(p.tier) : '—'}</dd>${p.decision_note ? html`<dt>Note</dt><dd>${p.decision_note}</dd>` : ''}</dl>
+${p.status === 'approved' && has(ctx.user, 'publishers.tier') ? form(ctx, `/review/publishers/${p.id}/tier`, html`<div class="row">${field('Tier', tierChoice(p.tier), 'Only the tiers open now (Setup > Settings, Store).')} ${button('Change tier', { kind: 'secondary' })}</div>`) : ''}
+${form(ctx, `/review/publishers/${p.id}`, html`${p.status !== 'approved' ? field('Tier when approved', tierChoice(p.tier), 'Who is behind this publisher. It goes into the risk score of every version.') : ''}
+${field('Note (sent to the applicant when refused)', input('note', '', { max: 1000 }))}
 <p class="row">${p.status !== 'approved' ? button('Approve', { name: 'decision', value: 'approve' }) : ''} ${p.status !== 'refused' ? button(p.status === 'approved' ? 'Suspend' : 'Refuse', { kind: 'danger', name: 'decision', value: 'refuse' }) : ''}</p>`)}`,
       });
     });
@@ -256,7 +274,10 @@ ${form(ctx, `/review/publishers/${p.id}`, html`${field('Note (sent to the applic
       if (!p) return notFound(ctx);
       const approve = req.body.decision === 'approve';
       const note = str(req.body.note, 1000);
-      await db.update('publishers', p.id, { status: approve ? 'approved' : 'refused', decided_by: ctx.user.id, decided_at: now(), decision_note: note || null });
+      const open = openTiers(await S.settings.get('store.open_tiers'));
+      const tier = open.includes(req.body.tier) ? req.body.tier : null;
+      if (approve && !tier) return ctx.redirect(`/review/publishers/${p.id}`, 'Choose one of the tiers open now.', 'error');
+      await db.update('publishers', p.id, { status: approve ? 'approved' : 'refused', decided_by: ctx.user.id, decided_at: now(), decision_note: note || null, ...(approve ? { tier } : {}) });
       const members = await db.all('SELECT u.* FROM publisher_members m JOIN users u ON u.id = m.user_id WHERE m.publisher_id = ?', [p.id]);
       for (const m of members) {
         if (approve) await grantRoles(db, m.id, ['publisher']);
@@ -264,8 +285,18 @@ ${form(ctx, `/review/publishers/${p.id}`, html`${field('Note (sent to the applic
       }
       // a refused or suspended publisher's items leave the store (they can come back after a new approval)
       if (!approve) await db.run("UPDATE items SET status = 'withdrawn', withdrawn_reason = ? WHERE publisher_id = ? AND status = 'live'", ['The publisher was suspended.', p.id]);
-      await ctx.audit(approve ? 'publisher.approve' : 'publisher.refuse', 'publisher', p.id, { note });
+      await ctx.audit(approve ? 'publisher.approve' : 'publisher.refuse', 'publisher', p.id, { note, ...(approve ? { tier } : {}) });
       await ctx.redirect('/review/publishers', approve ? `${p.name} approved.` : `${p.name} refused.`);
+    });
+    r.post('/review/publishers/:id/tier', need('publishers.tier'), async (req, res) => {
+      const ctx = req.ctx;
+      const p = await db.get("SELECT * FROM publishers WHERE id = ? AND status = 'approved'", [int(req.params.id)]);
+      if (!p) return notFound(ctx);
+      const tier = openTiers(await S.settings.get('store.open_tiers')).includes(req.body.tier) ? req.body.tier : null;
+      if (!tier) return ctx.redirect(`/review/publishers/${p.id}`, 'Choose one of the tiers open now.', 'error');
+      await db.update('publishers', p.id, { tier });
+      await ctx.audit('publisher.tier', 'publisher', p.id, { from: p.tier, to: tier });
+      await ctx.redirect(`/review/publishers/${p.id}`, `${p.name} is now: ${tierLabel(tier)}.`);
     });
   },
 };

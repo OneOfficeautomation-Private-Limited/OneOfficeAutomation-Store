@@ -12,7 +12,10 @@ roles, settings, lists, mail texts and audit log as the support portal). Pages a
 | Anyone | Browse and search, open item pages and version history, read the publisher pages |
 | Member (anyone with an account; no approval) | Download (each download is recorded), report an item, apply to publish |
 | Publisher (a member of an approved publisher) | List items, add screenshots, upload versions, send them for review, withdraw an item, manage the publisher's members and signing key |
-| Store reviewer | Approve or refuse publishers and versions (with a checklist), handle reports, withdraw or restore items, publish the signed template catalogue |
+| Store reviewer | Approve or refuse publishers (giving a tier), do the technical, content and security reviews of versions, handle reports, withdraw or restore items, publish the signed template catalogue |
+| Technical, Content, Security reviewer | Do only that review of a version; the security reviewer also hears when the daily check suspends an item |
+| Store manager | Approve publishers and change their tier, give the final approval of reviewed versions, keep the lists and the catalogue, read the audit log |
+| Store auditor | Read the audit log |
 | Administrator | Everything, including people and their roles, settings, lists, roles and the audit log |
 
 Roles and their permissions can be changed under **Setup > Roles and permissions**; people get roles under
@@ -28,6 +31,32 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
 | Templates and toolkits | Browse (search, kind, category, "works with version", newest / most downloaded), item page, listing, screenshots (PNG, JPEG, WebP, checked by their first bytes), versions; categories and licences are editable lists |
 | Review and catalogue | Review queue, version review with the automatic checks and a checklist, reports, withdraw and restore, the signed template catalogue, `/catalogue/toolkits.json` |
 | Administration | Settings, lists, roles, mail texts and outbox, audit log |
+
+## From upload to live (store phase 1)
+
+1. **Publisher.** A reviewer approves a publisher with a **tier**: ONEOFFICEAUTOMATION (first party), Certified partner,
+   Technology vendor, Customer, Community developer, Private publisher. Only the tiers in the setting `store.open_tiers`
+   can be given (first party and certified partners at launch); `publishers.tier` changes it later.
+2. **Listing.** Name, area and the **category axes** (core, apps, industry, region and law: lists under Setup > Lists),
+   and **what it needs**: the hosts it calls, the data it uses, and where its source code is.
+3. **Automatic checks** (below). They also list the web addresses in the file; one the listing does not declare stops
+   the version being sent for review.
+4. **Lane.** When sent, the version gets a **risk score** from the tier, the kind, the warnings, risky steps (patterns
+   in the list "Risky steps", like `*/delete*`) and whether the source is given (`src/lib/trust.mjs`):
+   | Lane | When | Needs |
+   |---|---|---|
+   | Fast | an update with no new hosts, its source given, score under 25 | technical review, one approval |
+   | Standard | the rest | technical and content reviews, one approval |
+   | Deep | score 50 or more; the source must be given | technical, content and security reviews, two approvals |
+5. **Reviews.** Each with its own checklist (lists `review_checklist`, `review_checklist_content`,
+   `review_checklist_security`); "Changes needed" sends the version back with a note.
+6. **Final approval** (`items.approve`). Rules in `src/lib/stages.mjs`: nobody reviews or approves an item of a publisher
+   they belong to; whoever approves did not review it (`store.two_person_rule`, on); Deep needs two different approvers.
+7. **Live,** with a **trust card** on the item page: tier, checks, reviews and lane, hosts, risky steps or signature,
+   source, last check.
+8. **Daily check** (`store.rescan`, on): the file of every live item's current version is read and checked again; one
+   that now fails (a changed file, a replaced publisher key, a new rule) takes its item out at once, tells the publisher
+   and the security reviewers, and is logged.
 
 ## Automatic checks on every upload
 
@@ -86,5 +115,6 @@ Single sign-on with oneofficeautomation.com (`SSO=on` and the `SSO_*` values, se
 ## Later
 
 - "Get from Store" inside the product (a separate list of changes in the Platform).
-- Ratings and reviews.
-- Paid items (phase 2), after D21 and D22.
+- Phase 2: building from source, a test matrix across product versions, an AI summary of what an item does, customer
+  and community publishers, ratings, private catalogues.
+- Phase 3: paid items (pricing, Razorpay Route, ledger, GST invoices, payouts, promotions), as decided on 13 Dec 2026.

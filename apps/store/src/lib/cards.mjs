@@ -2,8 +2,18 @@
 // (picture or the area's icon, type, area, title, summary, publisher, works with).
 import { html } from '@ooa-portals/portal-core/html.mjs';
 import { icon, glyph } from '@ooa-portals/portal-core/ui.mjs';
+import { tierLabel } from './trust.mjs';
 
 export const KINDS = { template: 'Template', toolkit: 'Toolkit' };
+
+/** The category axes besides the area (store_categories, the business function): each is an editable list, and an item
+ *  may sit under several codes of each. Adding a code under Setup > Lists needs no release. */
+export const AXES = [
+  { axis: 'core', list: 'store_core', label: 'Core', help: 'What it works with in every company' },
+  { axis: 'app', list: 'store_apps', label: 'Apps', help: 'The business apps it connects to' },
+  { axis: 'industry', list: 'store_industries', label: 'Industry', help: 'Made for one industry' },
+  { axis: 'region', list: 'store_regions', label: 'Region and law', help: 'Rules of one country or region' },
+];
 
 /** Icon and description of the starting areas; areas added under Setup > Lists get the grid icon and no line. */
 const AREAS = {
@@ -28,4 +38,5 @@ export const itemCard = (i) => html`<article class="item-card">
 <div class="meta"><a href="/publishers/${i.publisher_slug}">${i.publisher_name}</a><span>${worksWith(i.min_product)}</span></div></div></article>`;
 
 export const cardGrid = (rows) => html`<div class="cols-3 cards">${rows.map(itemCard)}</div>`;
-export const verified = () => html`<span class="badge ok">${glyph('check')} Verified publisher</span>`;
+/** The badge of an approved publisher: its tier (ONEOFFICEAUTOMATION, Certified partner, ...). */
+export const verified = (tier) => html`<span class="badge ok">${glyph('check')} ${tier ? tierLabel(tier) : 'Verified publisher'}</span>`;

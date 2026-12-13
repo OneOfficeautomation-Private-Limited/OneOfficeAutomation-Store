@@ -9,8 +9,10 @@ import { createApp } from '@ooa-portals/portal-core/app.mjs';
 import { hashPassword } from '@ooa-portals/portal-core/auth.mjs';
 import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
 import { modules } from '../src/modules/index.mjs';
+import { rescan } from '../src/modules/review.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
 import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions } from '../src/lib/checks.mjs';
+import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
 
 const quiet = { info() {}, warn() {}, error(m) { if (!/job /.test(m)) console.error(m); } };
 const PW = 'correct-horse-battery-9';
@@ -79,6 +81,10 @@ before(async () => {
   S = made.S;
   P.admin = await person('admin@x.test', 'staff', ['admin']);
   P.reviewer = await person('rev@x.test', 'staff', ['store_reviewer']);
+  P.manager = await person('manager@x.test', 'staff', ['store_manager']);
+  P.tech = await person('tech@x.test', 'staff', ['technical_reviewer']);
+  P.auditor = await person('auditor@x.test', 'staff', ['store_auditor']);
+  P.boss = await person('boss@x.test', 'staff', ['admin']);
   P.m = await person('m@acme.test', 'member', ['member']);
   P.other = await person('o@other.test', 'member', ['member']);
   P.plain = await person('p@plain.test', 'member', ['member']);
@@ -111,11 +117,29 @@ function cookieJar() {
     async flash(p) { return (await (await this.go(p)).text()).match(/class="flash[^"]*"[^>]*>([^<]*)/)?.[1] ?? ''; },
   };
 }
+// one session per person for the whole file: the store allows 8 sign-ins per address in 15 minutes
+const sessions = new Map();
 async function signedIn(email) {
+  if (sessions.has(email)) return sessions.get(email);
   const j = cookieJar();
+  sessions.set(email, j);
   const r = await j.post('/signin', { email, password: PW });
   assert.equal(r.status, 303, `sign-in of ${email}`);
   return j;
+}
+
+/** Every line of a review's checklist ticked. */
+const ticksFor = async (list) => Object.fromEntries((await S.lists.items(list)).map((c) => [`check_${c.code}`, 'on']));
+const LISTS = { technical: 'review_checklist', content: 'review_checklist_content', security: 'review_checklist_security' };
+/** The reviews a version's lane needs, by the store reviewer, then the final approval by the administrator. */
+async function reviewAndApprove(vId) {
+  const rv = await signedIn('rev@x.test');
+  const v = await db.get('SELECT lane FROM item_versions WHERE id = ?', [vId]);
+  const kinds = { fast: ['technical'], deep: ['technical', 'content', 'security'] }[v.lane] ?? ['technical', 'content'];
+  for (const kind of kinds) await rv.post(`/review/versions/${vId}/review`, { kind, verdict: 'pass', ...(await ticksFor(LISTS[kind])) }, `/review/versions/${vId}`);
+  const ad = await signedIn('admin@x.test');
+  await ad.post(`/review/versions/${vId}/approve`, {}, `/review/versions/${vId}`);
+  if (v.lane === 'deep') await (await signedIn('manager@x.test')).post(`/review/versions/${vId}/approve`, {}, `/review/versions/${vId}`);
 }
 
 // ---------- the parts without HTTP ----------
@@ -148,6 +172,29 @@ test('template checks: a clean export passes; typed passwords, changed content a
   assert.ok(checkTemplate(Buffer.from('<html>')).results.some((r) => /not JSON/.test(r.text)));
 });
 
+test('hosts and actions found in a template; example hosts do not count; declared hosts cover sub-domains', () => {
+  const t = checkTemplate(Buffer.from(JSON.stringify(bundle([flow('web', { url: 'https://API.acme.com:8443/v1', doc: 'see https://example.com/x and http://localhost/' })]))));
+  assert.deepEqual(t.manifest.hosts, ['api.acme.com']);
+  assert.deepEqual(t.manifest.actions, ['acme.excel/open', 'core/log']);
+  assert.deepEqual(undeclaredHosts(['api.acme.com', 'files.box.test2.com'], parseHosts('*.acme.com, https://files.box.test2.com/path')), []);
+  assert.deepEqual(undeclaredHosts(['acme.com', 'evil.com'], ['*.acme.com']), ['evil.com'], '*.acme.com covers acme.com, not other names');
+});
+
+test('risk score and lane: tier, kind, warnings, risky steps and source decide; Fast only for a clean update', () => {
+  assert.deepEqual(riskyActions(['ooa.file/delete', 'ooa.excel/open', 'ooa.email/send', 'ooa.file_transfer/send_command'], ['*/delete*', '*/send*']), ['ooa.email/send', 'ooa.file/delete', 'ooa.file_transfer/send_command']);
+  const base1 = { tier: 'first-party', kind: 'template', warnings: 0, undeclared: [], risky: [], source: true, hasApproved: true, newHosts: false };
+  assert.equal(assessRisk(base1).lane, 'fast');
+  assert.equal(assessRisk({ ...base1, hasApproved: false }).lane, 'standard', 'a first version is never Fast');
+  assert.equal(assessRisk({ ...base1, newHosts: true }).lane, 'standard', 'new hosts are never Fast');
+  assert.equal(assessRisk({ ...base1, source: false }).lane, 'standard', 'no source, no Fast lane');
+  const partner = { ...base1, tier: 'certified-partner', hasApproved: false, source: false };
+  assert.deepEqual([assessRisk(partner).score, assessRisk(partner).lane], [30, 'standard']);
+  const risky = assessRisk({ ...partner, risky: ['a/delete', 'b/send', 'c/run_command'] });
+  assert.deepEqual([risky.score, risky.lane], [60, 'deep']);
+  assert.ok(risky.reasons.some((r) => /Risky steps: a\/delete/.test(r)));
+  assert.equal(assessRisk({ ...partner, kind: 'toolkit', warnings: 1 }).lane, 'deep', 'a partner toolkit with a warning and no source');
+});
+
 test('toolkit checks: the publisher\'s signature must check out', () => {
   const pub = { slug: 'acme', public_key: acme.pub };
   assert.deepEqual(checkToolkit(jar('acme', acme.privateKey), pub).results.filter((r) => r.level === 'error'), []);
@@ -169,8 +216,11 @@ test('publisher: apply, approval by a reviewer, then publishing is allowed', asy
   assert.equal(p.status, 'pending');
   const rv = await signedIn('rev@x.test');
   assert.match(await (await rv.go('/review')).text(), /Acme Automation/);
-  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '' }, `/review/publishers/${p.id}`);
-  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'approved');
+  // a tier that is not open now is refused; the tier goes with the approval
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'community' }, `/review/publishers/${p.id}`);
+  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'pending', 'community developers are not open at launch');
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'certified-partner' }, `/review/publishers/${p.id}`);
+  assert.deepEqual({ ...(await db.get('SELECT status, tier FROM publishers WHERE id = ?', [p.id])) }, { status: 'approved', tier: 'certified-partner' });
   P.pub = p.id;
   // the owner adds the signing key
   const k = await m.post('/publishers/acme/manage', { name: 'Acme Automation', website: 'https://acme.test', about: 'Excel agents', public_key: acme.pub }, '/publishers/acme/manage');
@@ -179,10 +229,27 @@ test('publisher: apply, approval by a reviewer, then publishing is allowed', asy
   assert.equal((await (await fetch(`${base}/publishers/acme/key.pub`)).text()).trim(), acme.pub);
 });
 
+test('publisher tier: only a person with publishers.tier changes it, only to an open tier; the change is logged', async () => {
+  const rv = await signedIn('rev@x.test');
+  assert.equal((await rv.post(`/review/publishers/${P.pub}/tier`, { tier: 'first-party' }, `/review/publishers/${P.pub}`)).status, 403, 'a store reviewer may approve but not re-tier');
+  const ad = await signedIn('admin@x.test');
+  await ad.post(`/review/publishers/${P.pub}/tier`, { tier: 'customer' }, `/review/publishers/${P.pub}`);
+  assert.equal((await db.get('SELECT tier FROM publishers WHERE id = ?', [P.pub])).tier, 'certified-partner', 'customers are not open at launch');
+  await S.settings.set('store.open_tiers', 'first-party,certified-partner,customer');
+  await ad.post(`/review/publishers/${P.pub}/tier`, { tier: 'customer' }, `/review/publishers/${P.pub}`);
+  assert.equal((await db.get('SELECT tier FROM publishers WHERE id = ?', [P.pub])).tier, 'customer');
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'publisher.tier' AND object_id = ?", [String(P.pub)]));
+  await ad.post(`/review/publishers/${P.pub}/tier`, { tier: 'certified-partner' }, `/review/publishers/${P.pub}`);
+  await S.settings.set('store.open_tiers', 'first-party,certified-partner');
+});
+
 test('template: listing, upload with checks, review with checklist, then live and downloadable', async () => {
   const m = await signedIn('m@acme.test');
-  const made = await m.post('/publish/new/acme/template', { name: 'Invoice reader', slug: 'invoice-reader', summary: 'Reads invoices into Excel.', category: 'finance', licence: 'free-change', support: 'help@acme.test', description: 'Long text' }, '/publish/new/acme/template');
+  const made = await m.post('/publish/new/acme/template', { name: 'Invoice reader', slug: 'invoice-reader', summary: 'Reads invoices into Excel.', category: 'finance', licence: 'free-change', support: 'help@acme.test', description: 'Long text', ax_core_excel: 'on', ax_core_pdf: 'on', 'ax_region_india-gst-e-invoice': 'on', ax_core_nonsense: 'on' }, '/publish/new/acme/template');
   assert.equal(made.headers.get('location'), '/items/invoice-reader/edit');
+  // the category axes: only codes of the lists are kept
+  const inv = await db.get("SELECT id FROM items WHERE slug = 'invoice-reader'");
+  assert.deepEqual((await db.all('SELECT axis, code FROM item_tags WHERE item_id = ? ORDER BY axis, code', [inv.id])).map((t) => `${t.axis}:${t.code}`), ['core:excel', 'core:pdf', 'region:india-gst-e-invoice']);
   assert.equal((await fetch(`${base}/items/invoice-reader`)).status, 404, 'a draft is not public');
   // an upload with a typed password is kept as a draft with errors and cannot be sent
   const bad = await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '1.0.0', min_product: '0.2.0' }, JSON.stringify(bundle([flow('x', { password: 'typed' })])), 'b.json');
@@ -206,12 +273,26 @@ test('template: listing, upload with checks, review with checklist, then live an
   // review: the checklist is needed to approve, a reason to refuse
   const rv = await signedIn('rev@x.test');
   assert.match(await (await rv.go(`/review/versions/${v.id}`)).text(), /Automatic checks/);
-  await rv.post(`/review/versions/${v.id}`, { decision: 'approve' }, `/review/versions/${v.id}`);
-  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+  assert.match(await (await rv.go(`/review/versions/${v.id}`)).text(), /Standard lane/);
+  // a review without every line ticked, and a refusal without a reason, change nothing
+  await rv.post(`/review/versions/${v.id}/review`, { kind: 'technical', verdict: 'pass' }, `/review/versions/${v.id}`);
   await rv.post(`/review/versions/${v.id}`, { decision: 'refuse', note: '' }, `/review/versions/${v.id}`);
   assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
-  const ticks = Object.fromEntries((await S.lists.items('review_checklist')).map((c) => [`check_${c.code}`, 'on']));
-  await rv.post(`/review/versions/${v.id}`, { decision: 'approve', ...ticks }, `/review/versions/${v.id}`);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM version_reviews WHERE version_id = ?', [v.id])).n, 0);
+  // the publisher's member cannot review their own item, even with the permission
+  const m2 = await signedIn('m@acme.test');
+  assert.equal((await m2.post(`/review/versions/${v.id}/review`, { kind: 'technical', verdict: 'pass', ...(await ticksFor('review_checklist')) }, '/items/invoice-reader/edit')).status, 403);
+  // technical, then content; nobody approves before both are done
+  await rv.post(`/review/versions/${v.id}/review`, { kind: 'technical', verdict: 'pass', ...(await ticksFor('review_checklist')) }, `/review/versions/${v.id}`);
+  const ad = await signedIn('admin@x.test');
+  await ad.post(`/review/versions/${v.id}/approve`, {}, `/review/versions/${v.id}`);
+  assert.match(await ad.flash(`/review/versions/${v.id}`), /Waiting for: content review/);
+  await rv.post(`/review/versions/${v.id}/review`, { kind: 'content', verdict: 'pass', ...(await ticksFor('review_checklist_content')) }, `/review/versions/${v.id}`);
+  assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'admin@x.test' AND subject LIKE 'To approve:%'"), 'approvers are told');
+  // the two-person rule: the reviewer may not approve (they lack items.approve anyway); an admin who reviewed may not either
+  assert.equal((await rv.post(`/review/versions/${v.id}/approve`, {}, `/review/versions/${v.id}`)).status, 403);
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+  await ad.post(`/review/versions/${v.id}/approve`, {}, `/review/versions/${v.id}`);
   const item = await db.get("SELECT * FROM items WHERE slug = 'invoice-reader'");
   assert.equal(item.status, 'live');
   assert.equal(item.live_version_id, v.id);
@@ -232,6 +313,101 @@ test('template: listing, upload with checks, review with checklist, then live an
   assert.equal(JSON.parse(await dl.text()).format, 'ooa.bundle');
   assert.equal((await db.get('SELECT downloads FROM items WHERE id = ?', [item.id])).downloads, 1);
   assert.equal((await db.get('SELECT COUNT(*) AS n FROM downloads WHERE user_id = ?', [P.other])).n, 1);
+});
+
+test('declared hosts: a version that calls an undeclared host cannot be sent for review until the listing names it', async () => {
+  const m = await signedIn('m@acme.test');
+  const listing = { name: 'Rate fetcher', summary: 'Fetches rates.', category: 'finance', licence: 'free-change', support: 'help@acme.test' };
+  await m.post('/publish/new/acme/template', { ...listing, slug: 'rate-fetcher' }, '/publish/new/acme/template');
+  assert.match(await m.flash('/items/rate-fetcher/edit'), /Next: upload/);
+  await m.upload('/items/rate-fetcher/versions', '/items/rate-fetcher/edit', { version: '1.0.0' }, JSON.stringify(bundle([flow('rates', { url: 'https://rates.bank.test2.com/today' })])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'rate-fetcher'");
+  assert.ok(JSON.parse(v.checks).some((c) => c.level === 'warning' && /rates\.bank\.test2\.com/.test(c.text)), 'a warning at upload');
+  await m.post(`/items/rate-fetcher/versions/${v.id}/submit`, {}, '/items/rate-fetcher/edit');
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'draft', 'blocked at sending');
+  assert.equal((await m.post('/items/rate-fetcher/edit', { ...listing, declared_hosts: 'not a host!' }, '/items/rate-fetcher/edit')).status, 303);
+  assert.equal((await db.get("SELECT declared_hosts FROM items WHERE slug = 'rate-fetcher'")).declared_hosts, null, 'a bad host name is refused');
+  await m.post('/items/rate-fetcher/edit', { ...listing, declared_hosts: 'https://rates.bank.test2.com/\napi.other.test2.com', declared_data: 'Reads exchange rates.', source_url: 'https://git.acme.test/rates' }, '/items/rate-fetcher/edit');
+  assert.equal((await db.get("SELECT declared_hosts FROM items WHERE slug = 'rate-fetcher'")).declared_hosts, 'api.other.test2.com\nrates.bank.test2.com');
+  await m.post(`/items/rate-fetcher/versions/${v.id}/submit`, {}, '/items/rate-fetcher/edit');
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+});
+
+test('lane: a template with risky steps takes the Deep lane and needs its source before it can be sent', async () => {
+  const m = await signedIn('m@acme.test');
+  const listing = { name: 'Mail cleaner', summary: 'Deletes and forwards mail.', category: 'it', licence: 'free-change', support: 'help@acme.test' };
+  await m.post('/publish/new/acme/template', { ...listing, slug: 'mail-cleaner' }, '/publish/new/acme/template');
+  const steps = { id: 'id-mc', name: 'mc', variables: [], steps: [{ id: 's1', action: 'ooa.email/delete', args: {} }, { id: 's2', action: 'ooa.email/send', args: {} }, { id: 's3', action: 'ooa.file_transfer/send_command', args: {} }] };
+  await m.upload('/items/mail-cleaner/versions', '/items/mail-cleaner/edit', { version: '1.0.0' }, JSON.stringify(bundle([steps])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'mail-cleaner'");
+  await m.post(`/items/mail-cleaner/versions/${v.id}/submit`, {}, '/items/mail-cleaner/edit');
+  assert.match(await m.flash('/items/mail-cleaner/edit'), /Deep review lane .*source code/);
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'draft');
+  await m.post('/items/mail-cleaner/edit', { ...listing, source_url: 'https://git.acme.test/mail-cleaner' }, '/items/mail-cleaner/edit');
+  await m.post(`/items/mail-cleaner/versions/${v.id}/submit`, {}, '/items/mail-cleaner/edit');
+  const sent = await db.get('SELECT status, lane, risk_score, risk FROM item_versions WHERE id = ?', [v.id]);
+  assert.deepEqual([sent.status, sent.lane, Number(sent.risk_score)], ['in_review', 'deep', 50]);
+  assert.match(sent.risk, /Risky steps/);
+  assert.equal((await db.get("SELECT lane FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'rate-fetcher'")).lane, 'standard');
+});
+
+test('Deep lane: a security review, and two approvals by two people who did not review it', async () => {
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'mail-cleaner'");
+  const ad = await signedIn('admin@x.test');
+  await ad.post(`/review/versions/${v.id}/review`, { kind: 'security', verdict: 'pass', ...(await ticksFor('review_checklist_security')) }, `/review/versions/${v.id}`);
+  const rv = await signedIn('rev@x.test');
+  for (const kind of ['technical', 'content']) await rv.post(`/review/versions/${v.id}/review`, { kind, verdict: 'pass', ...(await ticksFor(LISTS[kind])) }, `/review/versions/${v.id}`);
+  assert.match(await (await rv.go('/review')).text(), /Final approval \(0 of 2\)/);
+  await ad.post(`/review/versions/${v.id}/approve`, {}, `/review/versions/${v.id}`);
+  assert.match(await ad.flash(`/review/versions/${v.id}`), /You reviewed this version/);
+  const mg = await signedIn('manager@x.test');
+  await mg.post(`/review/versions/${v.id}/approve`, {}, `/review/versions/${v.id}`);
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review', 'one of two');
+  await mg.post(`/review/versions/${v.id}/approve`, {}, `/review/versions/${v.id}`);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM version_approvals WHERE version_id = ?', [v.id])).n, 1, 'the same person twice counts once');
+  await (await signedIn('boss@x.test')).post(`/review/versions/${v.id}/approve`, {}, `/review/versions/${v.id}`);
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'approved');
+  assert.equal((await db.get("SELECT status FROM items WHERE slug = 'mail-cleaner'")).status, 'live');
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'version.approve' AND detail LIKE '%deep%'"));
+});
+
+test('trust card: tier, checks, the reviews done, hosts, risky steps and source of the current version', async () => {
+  const page = await (await fetch(`${base}/items/mail-cleaner`)).text();
+  const card = page.slice(page.indexOf('id="trust"'), page.indexOf('</section>', page.indexOf('id="trust"')));
+  assert.match(card, /Deep review lane/);
+  assert.match(card, /Publisher:<\/strong> Certified partner/);
+  assert.match(card, /Reviewed:<\/strong> technical, content, security/);
+  assert.match(card, /Calls:<\/strong> no outside hosts/);
+  assert.match(card, /class="t-warn"><svg[^>]*>.*<\/svg><span><strong>Risky steps:<\/strong> 3 \(ooa\.email\/delete, ooa\.email\/send, ooa\.file_transfer\/send_command\)/s);
+  assert.match(card, /Source code:<\/strong> given to the reviewers/);
+  assert.doesNotMatch(page, /style=/, 'no inline style');
+});
+
+test('staff roles: a technical reviewer does only the technical review; an auditor reads the log and reviews nothing', async () => {
+  const m = await signedIn('m@acme.test');
+  await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '1.5.0' }, JSON.stringify(bundle([flow('reader15')])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'invoice-reader' AND v.version = '1.5.0'");
+  await m.post(`/items/invoice-reader/versions/${v.id}/submit`, {}, '/items/invoice-reader/edit');
+  const tech = await signedIn('tech@x.test');
+  assert.equal((await tech.post(`/review/versions/${v.id}/review`, { kind: 'content', verdict: 'pass', ...(await ticksFor('review_checklist_content')) }, `/review/versions/${v.id}`)).status, 403);
+  await tech.post(`/review/versions/${v.id}/review`, { kind: 'technical', verdict: 'pass', ...(await ticksFor('review_checklist')) }, `/review/versions/${v.id}`);
+  assert.ok(await db.get("SELECT id FROM version_reviews WHERE version_id = ? AND kind = 'technical' AND user_id = ?", [v.id, P.tech]));
+  assert.equal((await tech.post(`/review/versions/${v.id}/approve`, {}, `/review/versions/${v.id}`)).status, 403, 'reviewers do not approve');
+  const au = await signedIn('auditor@x.test');
+  assert.equal((await au.go(`/review/versions/${v.id}`)).status, 403);
+  assert.equal((await au.go('/admin/audit')).status, 200);
+  await (await signedIn('rev@x.test')).post(`/review/versions/${v.id}`, { decision: 'refuse', note: 'Test version.' }, `/review/versions/${v.id}`);
+});
+
+test('changes needed: a reviewer sends the version back with a note, and the publisher is told', async () => {
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'rate-fetcher'");
+  const rv = await signedIn('rev@x.test');
+  await rv.post(`/review/versions/${v.id}/review`, { kind: 'content', verdict: 'changes', note: '' }, `/review/versions/${v.id}`);
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review', 'a note is needed');
+  await rv.post(`/review/versions/${v.id}/review`, { kind: 'content', verdict: 'changes', note: 'Say which bank.' }, `/review/versions/${v.id}`);
+  const after = await db.get('SELECT status, decision_note FROM item_versions WHERE id = ?', [v.id]);
+  assert.deepEqual([after.status, after.decision_note], ['refused', 'Content review: Say which bank.']);
+  assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'm@acme.test' AND subject LIKE 'Not approved: Rate fetcher%'"));
 });
 
 test('access: another member cannot manage the item; a refused publisher cannot publish', async () => {
@@ -269,8 +445,7 @@ test('toolkit: signed jar checked against the publisher key; listed in toolkits.
   assert.ok(!JSON.parse(v.checks).some((c) => c.level === 'error'), JSON.stringify(v.checks));
   await m.post(`/items/excel/versions/${v.id}/submit`, {}, '/items/excel/edit');
   const rv = await signedIn('rev@x.test');
-  const ticks = Object.fromEntries((await S.lists.items('review_checklist')).map((c) => [`check_${c.code}`, 'on']));
-  await rv.post(`/review/versions/${v.id}`, { decision: 'approve', ...ticks }, `/review/versions/${v.id}`);
+  await reviewAndApprove(v.id);
   const list = await (await fetch(`${base}/catalogue/toolkits.json`)).json();
   assert.equal(list.format, 'ooa-toolkits-1');
   assert.equal(list.toolkits.length, 1);
@@ -338,8 +513,7 @@ test('a higher approved version becomes the current one', async () => {
   const v = await db.get("SELECT * FROM item_versions WHERE version = '1.1.0'");
   await m.post(`/items/invoice-reader/versions/${v.id}/submit`, {}, '/items/invoice-reader/edit');
   const rv = await signedIn('rev@x.test');
-  const ticks = Object.fromEntries((await S.lists.items('review_checklist')).map((c) => [`check_${c.code}`, 'on']));
-  await rv.post(`/review/versions/${v.id}`, { decision: 'approve', ...ticks }, `/review/versions/${v.id}`);
+  await reviewAndApprove(v.id);
   assert.equal((await db.get("SELECT live_version_id FROM items WHERE slug = 'invoice-reader'")).live_version_id, v.id);
   const page = await (await fetch(`${base}/items/invoice-reader`)).text();
   assert.match(page, /1\.1\.0/);
@@ -386,20 +560,20 @@ test('people: an administrator makes a reviewer and switches an account off; not
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 1)]);
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 2)]);
 
-test('item page without pictures shows the area icon; publisher page lists the items with a verified badge', async () => {
+test('item page without pictures shows the area icon; publisher page lists the items with the tier badge', async () => {
   const page = await (await fetch(`${base}/items/invoice-reader`)).text();
   assert.match(page, /class="hero slim"/);
   assert.match(page, /class="item-visual"/, 'the area icon, never a made-up picture');
   assert.doesNotMatch(page, /\/images\/\d+/);
   assert.match(page, /What's new/);
   assert.match(page, /SHA-256/);
-  assert.match(page, /Verified publisher/);
+  assert.match(page, /Certified partner/);
   assert.doesNotMatch(page, /style=/, 'no inline styles (the CSP refuses them)');
   const pub = await fetch(`${base}/publishers/acme`);
   assert.equal(pub.status, 200);
   const ph = await pub.text();
   assert.match(ph, /Acme Automation/);
-  assert.match(ph, /Verified publisher/);
+  assert.match(ph, /Certified partner/);
   assert.match(ph, /href="https:\/\/acme\.test"/);
   assert.match(ph, /href="\/items\/invoice-reader"/);
   assert.equal((await fetch(`${base}/publishers/other`)).status, 404, 'a refused publisher has no public page');
@@ -484,6 +658,12 @@ test('browse list in the page kit: filters in the address, numbering on page 2, 
   const h4 = await (await fetch(`${base}/items?q=kitlist&sort=popular`)).text();
   assert.ok(h4.indexOf('Kitlist item 29') < h4.indexOf('Kitlist item 28'), 'most downloaded first');
   assert.match(await (await fetch(`${base}/items?q=kitlist&category=nonsense`)).text(), /of 30/, 'an unknown value is ignored');
+  // a category axis: a filter once a live item carries a code; the item page links to it
+  for (const i of [1, 2, 4]) await db.insert('item_tags', { item_id: (await db.get('SELECT id FROM items WHERE slug = ?', [`kit-item-${i}`])).id, axis: 'app', code: 'tally' });
+  const h5 = await (await fetch(`${base}/items?q=kitlist&app=tally`)).text();
+  assert.match(h5, /Showing 1–3 of 3/);
+  assert.match(h5, /class="ok-chip">Apps: Tally/);
+  assert.match(await (await fetch(`${base}/items/kit-item-1`)).text(), /<dt>Apps<\/dt><dd><a href="\/items\?app=tally">Tally<\/a>/);
 });
 
 test('review lists in the page kit; Who has access for administrators only', async () => {
@@ -549,4 +729,24 @@ test('review queue and reports in the page kit: filters, chips, the close form, 
   const o = await signedIn('o@other.test');
   assert.equal((await o.go('/review')).status, 403);
   assert.equal((await o.go('/review/reports')).status, 403);
+});
+
+test('nightly check: live versions are read again; one that now fails takes its item out and the people are told', async () => {
+  const first = await rescan(S);
+  assert.ok(first.scanned >= 3);
+  assert.deepEqual(first.suspended, []);
+  assert.ok((await db.get("SELECT v.scanned_at FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.slug = 'invoice-reader'")).scanned_at);
+  // the publisher's key is replaced: the toolkit signed with the old key no longer checks out
+  const other = keyPair();
+  const before = (await db.get('SELECT public_key FROM publishers WHERE id = ?', [P.pub])).public_key;
+  await db.run('UPDATE publishers SET public_key = ? WHERE id = ?', [other.pub, P.pub]);
+  const second = await rescan(S);
+  assert.deepEqual(second.suspended, ['excel']);
+  const item = await db.get("SELECT status, withdrawn_reason FROM items WHERE slug = 'excel'");
+  assert.equal(item.status, 'withdrawn');
+  assert.match(item.withdrawn_reason, /^Suspended by the nightly check: The signature does not check out/);
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'item.suspend'"));
+  assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'rev@x.test' AND subject = 'Suspended: Excel toolkit'"), 'security reviewers are told');
+  assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'm@acme.test' AND subject = 'Withdrawn: Excel toolkit'"), 'the publisher is told');
+  await db.run('UPDATE publishers SET public_key = ? WHERE id = ?', [before, P.pub]);
 });
