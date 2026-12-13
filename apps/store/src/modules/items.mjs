@@ -268,7 +268,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
         hero: heroSlim({
           crumbs: [['/', 'Store'], [`/items?kind=${item.kind}`, `${KINDS[item.kind]}s`], [`/items?category=${item.category}`, area], item.name],
           title: item.name, lead: item.summary,
-          meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? verified() : ''}
+          meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? verified(pub.tier) : ''}
 <span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>
 ${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${item.status !== 'live' ? badge(item.status, 'warn') : ''}`,
           actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
@@ -305,7 +305,7 @@ ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener
 <p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">No version to download.</p>`}
 <dl class="kv"><dt>Publisher</dt><dd><a href="/publishers/${pub.slug}">${pub.name}</a></dd><dt>Version</dt><dd>${live?.version ?? '—'}</dd><dt>Support</dt><dd>${support}</dd></dl>
 ${ctx.user && item.status === 'live' ? html`<p class="small"><a href="/items/${item.slug}/report">Report this item</a></p>` : ''}</section>
-<section class="card"><h2>${pub.name}</h2>${pub.status === 'approved' ? html`<p>${verified()}</p>` : ''}${pub.about ? html`<p class="muted small">${pub.about.slice(0, 220)}${pub.about.length > 220 ? '…' : ''}</p>` : ''}<p><a href="/publishers/${pub.slug}">All items of this publisher ${glyph('arrow')}</a></p></section>
+<section class="card"><h2>${pub.name}</h2>${pub.status === 'approved' ? html`<p>${verified(pub.tier)}</p>` : ''}${pub.about ? html`<p class="muted small">${pub.about.slice(0, 220)}${pub.about.length > 220 ? '…' : ''}</p>` : ''}<p><a href="/publishers/${pub.slug}">All items of this publisher ${glyph('arrow')}</a></p></section>
 ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Featured</h2><p class="muted small">${Number(item.featured) ? 'Shown in the Featured row of the store home.' : 'Not in the Featured row.'}</p>${form(ctx, `/review/items/${item.id}/feature`, button(Number(item.featured) ? 'Take out of Featured' : 'Feature on the home page', { kind: 'secondary', name: 'on', value: Number(item.featured) ? '0' : '1' }))}</section>` : ''}
 </aside></div>`,
       });

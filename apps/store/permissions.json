@@ -32,6 +32,7 @@
         "users.manage": "all",
         "publishers.apply": "all",
         "publishers.review": "all",
+        "publishers.tier": "all",
         "items.publish": "all",
         "items.download": "all",
         "items.review": "all",
@@ -92,6 +93,14 @@
     {
       "key": "publishers.review",
       "label": "Approve or refuse publishers",
+      "group": "Review",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "publishers.tier",
+      "label": "Change a publisher's tier",
       "group": "Review",
       "scopes": [
         "all"

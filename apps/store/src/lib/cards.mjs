@@ -2,6 +2,7 @@
 // (picture or the area's icon, type, area, title, summary, publisher, works with).
 import { html } from '@ooa-portals/portal-core/html.mjs';
 import { icon, glyph } from '@ooa-portals/portal-core/ui.mjs';
+import { tierLabel } from './trust.mjs';
 
 export const KINDS = { template: 'Template', toolkit: 'Toolkit' };
 
@@ -28,4 +29,5 @@ export const itemCard = (i) => html`<article class="item-card">
 <div class="meta"><a href="/publishers/${i.publisher_slug}">${i.publisher_name}</a><span>${worksWith(i.min_product)}</span></div></div></article>`;
 
 export const cardGrid = (rows) => html`<div class="cols-3 cards">${rows.map(itemCard)}</div>`;
-export const verified = () => html`<span class="badge ok">${glyph('check')} Verified publisher</span>`;
+/** The badge of an approved publisher: its tier (ONEOFFICEAUTOMATION, Certified partner, ...). */
+export const verified = (tier) => html`<span class="badge ok">${glyph('check')} ${tier ? tierLabel(tier) : 'Verified publisher'}</span>`;

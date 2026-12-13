@@ -111,8 +111,12 @@ function cookieJar() {
     async flash(p) { return (await (await this.go(p)).text()).match(/class="flash[^"]*"[^>]*>([^<]*)/)?.[1] ?? ''; },
   };
 }
+// one session per person for the whole file: the store allows 8 sign-ins per address in 15 minutes
+const sessions = new Map();
 async function signedIn(email) {
+  if (sessions.has(email)) return sessions.get(email);
   const j = cookieJar();
+  sessions.set(email, j);
   const r = await j.post('/signin', { email, password: PW });
   assert.equal(r.status, 303, `sign-in of ${email}`);
   return j;
@@ -169,14 +173,31 @@ test('publisher: apply, approval by a reviewer, then publishing is allowed', asy
   assert.equal(p.status, 'pending');
   const rv = await signedIn('rev@x.test');
   assert.match(await (await rv.go('/review')).text(), /Acme Automation/);
-  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '' }, `/review/publishers/${p.id}`);
-  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'approved');
+  // a tier that is not open now is refused; the tier goes with the approval
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'community' }, `/review/publishers/${p.id}`);
+  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'pending', 'community developers are not open at launch');
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'certified-partner' }, `/review/publishers/${p.id}`);
+  assert.deepEqual({ ...(await db.get('SELECT status, tier FROM publishers WHERE id = ?', [p.id])) }, { status: 'approved', tier: 'certified-partner' });
   P.pub = p.id;
   // the owner adds the signing key
   const k = await m.post('/publishers/acme/manage', { name: 'Acme Automation', website: 'https://acme.test', about: 'Excel agents', public_key: acme.pub }, '/publishers/acme/manage');
   assert.equal(k.status, 303);
   assert.equal((await db.get('SELECT public_key FROM publishers WHERE id = ?', [p.id])).public_key, acme.pub);
   assert.equal((await (await fetch(`${base}/publishers/acme/key.pub`)).text()).trim(), acme.pub);
+});
+
+test('publisher tier: only a person with publishers.tier changes it, only to an open tier; the change is logged', async () => {
+  const rv = await signedIn('rev@x.test');
+  assert.equal((await rv.post(`/review/publishers/${P.pub}/tier`, { tier: 'first-party' }, `/review/publishers/${P.pub}`)).status, 403, 'a store reviewer may approve but not re-tier');
+  const ad = await signedIn('admin@x.test');
+  await ad.post(`/review/publishers/${P.pub}/tier`, { tier: 'customer' }, `/review/publishers/${P.pub}`);
+  assert.equal((await db.get('SELECT tier FROM publishers WHERE id = ?', [P.pub])).tier, 'certified-partner', 'customers are not open at launch');
+  await S.settings.set('store.open_tiers', 'first-party,certified-partner,customer');
+  await ad.post(`/review/publishers/${P.pub}/tier`, { tier: 'customer' }, `/review/publishers/${P.pub}`);
+  assert.equal((await db.get('SELECT tier FROM publishers WHERE id = ?', [P.pub])).tier, 'customer');
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'publisher.tier' AND object_id = ?", [String(P.pub)]));
+  await ad.post(`/review/publishers/${P.pub}/tier`, { tier: 'certified-partner' }, `/review/publishers/${P.pub}`);
+  await S.settings.set('store.open_tiers', 'first-party,certified-partner');
 });
 
 test('template: listing, upload with checks, review with checklist, then live and downloadable', async () => {
@@ -386,20 +407,20 @@ test('people: an administrator makes a reviewer and switches an account off; not
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 1)]);
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 2)]);
 
-test('item page without pictures shows the area icon; publisher page lists the items with a verified badge', async () => {
+test('item page without pictures shows the area icon; publisher page lists the items with the tier badge', async () => {
   const page = await (await fetch(`${base}/items/invoice-reader`)).text();
   assert.match(page, /class="hero slim"/);
   assert.match(page, /class="item-visual"/, 'the area icon, never a made-up picture');
   assert.doesNotMatch(page, /\/images\/\d+/);
   assert.match(page, /What's new/);
   assert.match(page, /SHA-256/);
-  assert.match(page, /Verified publisher/);
+  assert.match(page, /Certified partner/);
   assert.doesNotMatch(page, /style=/, 'no inline styles (the CSP refuses them)');
   const pub = await fetch(`${base}/publishers/acme`);
   assert.equal(pub.status, 200);
   const ph = await pub.text();
   assert.match(ph, /Acme Automation/);
-  assert.match(ph, /Verified publisher/);
+  assert.match(ph, /Certified partner/);
   assert.match(ph, /href="https:\/\/acme\.test"/);
   assert.match(ph, /href="\/items\/invoice-reader"/);
   assert.equal((await fetch(`${base}/publishers/other`)).status, 404, 'a refused publisher has no public page');

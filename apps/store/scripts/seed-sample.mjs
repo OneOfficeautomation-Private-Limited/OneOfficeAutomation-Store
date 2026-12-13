@@ -39,7 +39,7 @@ const { publicKey, privateKey } = generateKeyPairSync('ed25519');
 const pubKey = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
 const ooa = (await db.get("SELECT id FROM publishers WHERE slug = 'oneofficeautomation'")).id;
 await db.insert('publisher_members', { publisher_id: ooa, user_id: admin, owner: 1, created_at: now() });
-const sample = await db.insert('publishers', { slug: 'sample-partner', name: 'Sample Partner Ltd', website: 'https://partner.example.test', about: 'A sample partner that publishes Excel and mail agents.', status: 'approved', public_key: pubKey, created_by: pubUser, created_at: now(), decided_by: reviewer, decided_at: now() });
+const sample = await db.insert('publishers', { slug: 'sample-partner', name: 'Sample Partner Ltd', website: 'https://partner.example.test', about: 'A sample partner that publishes Excel and mail agents.', status: 'approved', tier: 'certified-partner', public_key: pubKey, created_by: pubUser, created_at: now(), decided_by: reviewer, decided_at: now() });
 await db.insert('publisher_members', { publisher_id: sample, user_id: pubUser, owner: 1, created_at: now() });
 
 const flow = (name, steps) => ({ id: `sample-${name.toLowerCase().replace(/\W+/g, '-')}`, name, variables: [{ name: 'inputFolder', type: 'string', default: 'C:\\Data\\In' }], steps });
