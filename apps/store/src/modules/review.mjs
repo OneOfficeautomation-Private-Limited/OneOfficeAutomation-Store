@@ -17,6 +17,8 @@ import { checkCatalogue, compareVersions } from '../lib/checks.mjs';
 import { writeZip } from '../lib/zip.mjs';
 import { KINDS, refreshLive, showChecks, checkResults } from './items.mjs';
 import { membersOf, reviewers } from './publishers.mjs';
+import { LANES, REVIEWS } from '../lib/trust.mjs';
+import { stageOf, reviewBlock, approveBlock } from '../lib/stages.mjs';
 
 const feedPath = (S) => path.join(S.config.dataDir, 'catalogue', 'templates.json');
 
@@ -47,14 +49,28 @@ export const reviewModule = {
         id: 'id', sha256: 'str:64!', size: 'bigint!', templates: 'int!', created: 'str:40', checks: 'json', uploaded_by: 'ref', uploaded_at: 'time!',
       }),
     ],
+  }, {
+    // review stages (store phase 1): the reviews a version's lane needs, then final approval by someone else
+    id: '002',
+    tables: [
+      tbl('version_reviews', { id: 'id', version_id: 'ref!', kind: 'str:20!', user_id: 'ref!', verdict: 'str:20!', note: 'text', checklist: 'json', at: 'time!' }, { indexes: [['version_id']] }),
+      tbl('version_approvals', { id: 'id', version_id: 'ref!', user_id: 'ref!', note: 'text', at: 'time!' }, { unique: [['version_id', 'user_id']] }),
+    ],
   }],
   permissions: [
     { key: 'items.review', label: 'Review versions and reports', group: 'Review' },
     { key: 'catalogue.manage', label: 'Publish the signed template catalogue', group: 'Review' },
+    { key: 'reviews.technical', label: 'Do the technical review of a version', group: 'Review' },
+    { key: 'reviews.content', label: 'Do the content review of a version', group: 'Review' },
+    { key: 'reviews.security', label: 'Do the security review of a version', group: 'Review' },
+    { key: 'items.approve', label: 'Give the final approval of a reviewed version', group: 'Review' },
+  ],
+  settings: [
+    { key: 'store.two_person_rule', value: true, label: 'Two-person rule: whoever approves a version did not review it', group: 'Store', type: 'bool' },
   ],
   roles: [
-    { code: 'admin', grants: { 'items.review': 'all', 'catalogue.manage': 'all' } },
-    { code: 'store_reviewer', grants: { 'items.review': 'all', 'catalogue.manage': 'all' } },
+    { code: 'admin', grants: { 'items.review': 'all', 'catalogue.manage': 'all', 'reviews.technical': 'all', 'reviews.content': 'all', 'reviews.security': 'all', 'items.approve': 'all' } },
+    { code: 'store_reviewer', grants: { 'items.review': 'all', 'catalogue.manage': 'all', 'reviews.technical': 'all', 'reviews.content': 'all', 'reviews.security': 'all' } },
   ],
   lists: [
     {
@@ -68,7 +84,25 @@ export const reviewModule = {
       ],
     },
     {
-      name: 'review_checklist', label: 'Review checklist', help: 'A reviewer ticks every item before approving a version.',
+      name: 'review_checklist_content', label: 'Review checklist: content', help: 'The content reviewer ticks every line.',
+      items: [
+        { code: 'claims', label: 'Name, summary and pictures make no claim the item does not keep' },
+        { code: 'categories', label: 'Area and categories fit what it does' },
+        { code: 'samples', label: 'Pictures show sample data only' },
+        { code: 'names', label: "No other company's name or logo used without its permission" },
+      ],
+    },
+    {
+      name: 'review_checklist_security', label: 'Review checklist: security', help: 'The security reviewer ticks every line (Deep lane).',
+      items: [
+        { code: 'hosts', label: 'The hosts it calls are the declared ones, and each has a reason' },
+        { code: 'risky', label: 'Every risky step (delete, send, run code) is needed for what it does' },
+        { code: 'source', label: 'The source code was read, and builds into what was uploaded' },
+        { code: 'secrets', label: 'Credentials come from the vault; no personal data leaves the company unannounced' },
+      ],
+    },
+    {
+      name: 'review_checklist', label: 'Review checklist: technical', help: 'The technical reviewer ticks every line.',
       items: [
         { code: 'listing', label: 'Name, summary and description say truthfully what it does' },
         { code: 'nodata', label: 'No customer data, personal data or credentials in the file or the pictures' },
@@ -79,18 +113,32 @@ export const reviewModule = {
     },
   ],
   templates: [
+    { key: 'version.ready', label: 'Version reviewed, waiting for final approval (to approvers)', subject: 'To approve: {{item}} {{version}}', body: '{{item}} {{version}} passed its reviews ({{lane}} lane) and waits for final approval.\n\n{{site}}/review/versions/{{id}}\n' },
     { key: 'version.approved', label: 'Version approved (to the publisher)', subject: 'Approved: {{item}} {{version}}', body: '{{item}} {{version}} is approved{{current}}.\n\n{{note}}\n\n{{site}}/items/{{slug}}\n' },
     { key: 'version.refused', label: 'Version refused (to the publisher)', subject: 'Not approved: {{item}} {{version}}', body: '{{item}} {{version}} was not approved.\n\nReason: {{note}}\n\nFix it and upload a new version: {{site}}/items/{{slug}}/edit\n' },
     { key: 'item.withdrawn', label: 'Item withdrawn by a reviewer (to the publisher)', subject: 'Withdrawn: {{item}}', body: 'A reviewer took {{item}} out of the store.\n\nReason: {{note}}\n\n{{site}}/items/{{slug}}/edit\n' },
     { key: 'report.new', label: 'Item reported (to reviewers)', subject: 'Reported: {{item}}', body: 'Someone reported {{item}}: {{reason}}.\n\n{{details}}\n\n{{site}}/review/reports\n' },
   ],
-  menu: (ctx) => (has(ctx.user, 'items.review') || has(ctx.user, 'publishers.review') ? [{ href: '/review', label: 'Review', group: 'Admin', order: 30, icon: 'check2' }] : []),
+  menu: (ctx) => (has(ctx.user, 'items.review') || has(ctx.user, 'items.approve') || has(ctx.user, 'publishers.review') ? [{ href: '/review', label: 'Review', group: 'Admin', order: 30, icon: 'check2' }] : []),
   setupLinks: () => [
     { group: 'Store', href: '/review/catalogue', label: 'Signed template catalogue', perm: 'catalogue.manage' },
     { group: 'Store', href: '/admin/lists', label: 'Review checklist and report reasons (Lists)', perm: 'admin.lists' },
   ],
   routes(r, S) {
     const db = S.db;
+
+    // ---- review stages (lib/stages.mjs holds the rules) ----
+    const stageFor = async (v) => {
+      const reviews = await db.all("SELECT r.*, u.name AS user_name FROM version_reviews r JOIN users u ON u.id = r.user_id WHERE r.version_id = ? AND r.verdict = 'pass' ORDER BY r.id", [v.id]);
+      const approvals = await db.all('SELECT a.*, u.name AS user_name FROM version_approvals a JOIN users u ON u.id = a.user_id WHERE a.version_id = ? ORDER BY a.id', [v.id]);
+      return { reviews, stage: stageOf(v, reviews, approvals) };
+    };
+    const whoFor = async (ctx, item) => ({
+      id: ctx.user.id, may: (perm) => has(ctx.user, perm),
+      member: Boolean(await db.get('SELECT id FROM publisher_members WHERE publisher_id = ? AND user_id = ?', [item.publisher_id, ctx.user.id])),
+    });
+    const twoPerson = async () => (await S.settings.get('store.two_person_rule')) !== false;
+    const mayActOnVersions = (u) => has(u, 'items.review') || has(u, 'items.approve');
 
     // ---- reports (any signed-in person) ----
     const liveItem = (slug) => db.get("SELECT * FROM items WHERE slug = ? AND status = 'live'", [str(slug, 60)]);
@@ -126,7 +174,7 @@ ${field('Details', textarea('details', '', { rows: 6, max: 4000 }), 'What you sa
     // ---- the queue (page kit, look A): versions and publishers waiting, in one list; the other review lists on the left ----
     r.get('/review', need(), async (req, res) => {
       const ctx = req.ctx;
-      const canItems = has(ctx.user, 'items.review');
+      const canItems = mayActOnVersions(ctx.user);
       const canPubs = has(ctx.user, 'publishers.review');
       if (!canItems && !canPubs) return render(ctx, { status: 403, title: 'Not allowed', body: html`<h1>Not allowed</h1>` });
       const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
@@ -135,7 +183,11 @@ ${field('Details', textarea('details', '', { rows: 6, max: 4000 }), 'What you sa
       const pubs = canPubs ? await db.all("SELECT * FROM publishers WHERE status = 'pending' ORDER BY created_at") : [];
       const reports = canItems ? Number((await db.get("SELECT COUNT(*) AS n FROM item_reports WHERE status = 'open'"))?.n ?? 0) : 0;
       const rows = [
-        ...versions.map((v) => ({ id: v.id, what: 'version', label: `${v.item_name} ${v.version}`, href: `/review/versions/${v.id}`, kind: v.kind, publisher: v.publisher_name, checks: v.checks, at: v.submitted_at })),
+        ...await Promise.all(versions.map(async (v) => {
+          const { stage } = await stageFor(v);
+          const step = stage.readyToApprove ? `Final approval${stage.approvalsNeeded > 1 ? ` (${stage.approvals.length} of ${stage.approvalsNeeded})` : ''}` : `${stage.needed.length - stage.missing.length} of ${stage.needed.length} reviews`;
+          return { id: v.id, what: 'version', label: `${v.item_name} ${v.version}`, href: `/review/versions/${v.id}`, kind: v.kind, publisher: v.publisher_name, checks: v.checks, at: v.submitted_at, lane: LANES[stage.lane].label, step };
+        })),
         ...pubs.map((p) => ({ id: p.id, what: 'publisher', label: p.name, slug: p.slug, href: `/review/publishers/${p.id}`, kind: '', publisher: p.name, at: p.created_at })),
       ];
       const WHAT = { version: 'New version', publisher: 'Publisher application' };
@@ -154,7 +206,7 @@ ${field('Details', textarea('details', '', { rows: 6, max: 4000 }), 'What you sa
           ...(canPubs ? [{ label: 'Publisher applications', count: pubs.length, href: hrefWith('/review', query, { what: state.filters.what === 'publisher' ? null : 'publisher' }), current: state.filters.what === 'publisher' }] : []),
         ] },
         { label: 'Other lists', open: true, items: [
-          ...(canItems ? [{ label: 'Reports', count: reports, href: '/review/reports' }, { label: 'All items', href: '/review/items' }] : []),
+          ...(has(ctx.user, 'items.review') ? [{ label: 'Reports', count: reports, href: '/review/reports' }, { label: 'All items', href: '/review/items' }] : []),
           ...(canItems && has(ctx.user, 'catalogue.manage') ? [{ label: 'Signed template catalogue', href: '/review/catalogue' }] : []),
           ...(canPubs ? [{ label: 'All publishers', href: '/review/publishers' }] : []),
         ] },
@@ -171,7 +223,7 @@ ${field('Details', textarea('details', '', { rows: 6, max: 4000 }), 'What you sa
         search: { placeholder: 'Item, version or publisher' }, filters, sort, state, result, groups, groupsLabel: 'Review lists',
         columns: [
           { key: 'label', label: 'What', width: 32, cls: 'wrap', html: (x) => `<a href="${esc(x.href)}">${esc(x.label)}</a>${x.slug ? ` <span class="muted mono">${esc(x.slug)}</span>` : ''}` },
-          { key: 'what', label: 'Waiting', width: 16, html: (x) => esc(WHAT[x.what]) },
+          { key: 'what', label: 'Waiting', width: 16, html: (x) => (x.what === 'version' ? `${esc(x.step)}<br><span class="muted small">${esc(x.lane)} lane</span>` : esc(WHAT[x.what])) },
           { key: 'kind', label: 'Type', width: 10, html: (x) => esc(KINDS[x.kind] ?? '—') },
           { key: 'publisher', label: 'Publisher', width: 16, cls: 'wrap' },
           { key: 'checks', label: 'Checks', width: 10, html: checksCell },
@@ -183,22 +235,42 @@ ${field('Details', textarea('details', '', { rows: 6, max: 4000 }), 'What you sa
     });
 
     // ---- one version ----
-    r.get('/review/versions/:id', need('items.review'), async (req, res) => {
+    r.get('/review/versions/:id', need(), async (req, res) => {
       const ctx = req.ctx;
+      if (!mayActOnVersions(ctx.user)) return render(ctx, { status: 403, title: 'Not allowed', body: html`<h1>Not allowed</h1>` });
       const v = await db.get('SELECT * FROM item_versions WHERE id = ?', [int(req.params.id)]);
       if (!v) return notFound(ctx);
       const item = await db.get('SELECT * FROM items WHERE id = ?', [v.item_id]);
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
       const manifest = v.manifest ? JSON.parse(v.manifest) : null;
-      const checklist = await S.lists.items('review_checklist');
+      const { reviews, stage } = await stageFor(v);
+      const who = await whoFor(ctx, item);
+      const tp = await twoPerson();
+      const lists = Object.fromEntries(await Promise.all(Object.entries(REVIEWS).map(async ([k, x]) => [k, await S.lists.items(x.list)])));
+      const risk = v.risk ? JSON.parse(v.risk) : [];
+      const reviewForm = (kind) => {
+        const block = reviewBlock(who, stage, kind, { twoPerson: tp });
+        if (stage.done[kind]) return html`<li>${badge('Passed', 'ok')} <strong>${REVIEWS[kind].label}</strong> <span class="muted small">by ${stage.done[kind].user_name}, ${when(ctx, stage.done[kind].at)}</span></li>`;
+        if (block) return html`<li>${badge('Waiting', 'warn')} <strong>${REVIEWS[kind].label}</strong> <span class="muted small">${who.may(REVIEWS[kind].perm) ? block : ''}</span></li>`;
+        return html`<li>${badge('Waiting', 'warn')} <strong>${REVIEWS[kind].label}</strong>
+${form(ctx, `/review/versions/${v.id}/review`, html`<input type="hidden" name="kind" value="${kind}">${lists[kind].map((c) => html`<p>${checkbox(`check_${c.code}`, false, c.label)}</p>`)}
+${field('Note (needed for Changes needed: the publisher reads it)', textarea('note', '', { rows: 3, max: 4000 }))}
+<p>${errors ? html`<span class="muted small">The checks found errors, so it can only go back.</span>` : button('Passed', { name: 'verdict', value: 'pass' })} ${button('Changes needed', { kind: 'danger', name: 'verdict', value: 'changes' })}</p>`)}</li>`;
+      };
+      const approveWhy = approveBlock(who, stage, reviews, { twoPerson: tp });
       const earlier = (await db.all("SELECT version, decided_at FROM item_versions WHERE item_id = ? AND status = 'approved'", [item.id])).sort((a, b) => compareVersions(b.version, a.version));
       const errors = checkResults(v.checks).filter((c) => c.level === 'error').length;
+      const lane = LANES[stage.lane];
       render(ctx, {
         title: `Review ${item.name} ${v.version}`, wide: true,
         body: html`<p class="muted"><a href="/review">Review</a></p><h1>${item.name} ${v.version}</h1>
 <p class="muted">${KINDS[item.kind]} by <a href="/publishers/${p.slug}">${p.name}</a> · ${badge(v.status.replace('_', ' '), v.status === 'approved' ? 'ok' : 'warn')} · <a href="/items/${item.slug}">Item page</a></p>
 <div class="item-layout"><div>
+<section class="card"><h2>${lane.label} lane${v.risk_score != null ? html` <span class="muted small">risk ${v.risk_score} of 100</span>` : ''}</h2><p class="muted small">${lane.text} Needs: ${stage.needed.map((k) => REVIEWS[k].label.toLowerCase()).join(', ')}; ${lane.approvals === 1 ? 'one final approval' : `${lane.approvals} final approvals by different people`}.</p>
+${risk.length ? html`<ul class="small">${risk.map((x) => html`<li>${x}</li>`)}</ul>` : ''}</section>
 <section class="card"><h2>Automatic checks</h2>${showChecks(v.checks)}</section>
+<section class="card"><h2>What it declares</h2><dl class="kv"><dt>Hosts it calls</dt><dd class="mono small">${item.declared_hosts ?? 'none'}</dd><dt>Found in the file</dt><dd class="mono small">${(manifest?.hosts ?? []).join(', ') || 'none'}</dd>
+<dt>Data</dt><dd>${item.declared_data ?? '—'}</dd><dt>Source code</dt><dd>${item.source_url ? html`<a href="${item.source_url}" rel="noopener nofollow">${item.source_url}</a>` : 'not given'}</dd></dl></section>
 <section class="card"><h2>What it holds</h2>
 ${item.kind === 'toolkit' && manifest ? html`<dl class="kv"><dt>Class</dt><dd class="mono">${manifest.class}</dd><dt>Publisher in the jar</dt><dd class="mono">${manifest.publisher}</dd><dt>Toolkit id (listing)</dt><dd class="mono">${item.toolkit_id}</dd><dt>Classes</dt><dd>${manifest.classes}</dd></dl>` : ''}
 ${item.kind === 'template' && manifest ? html`${table(manifest.agents, [{ label: 'Agent', cell: (a) => a.name }, { label: 'Path', cell: (a) => html`<span class="mono small">${a.path}</span>` }, { label: 'SHA-256', cell: (a) => html`<span class="mono small">${String(a.sha256).slice(0, 12)}…</span>` }])}
@@ -207,40 +279,89 @@ ${manifest.toolkits.length ? html`<p>Toolkits used: <span class="mono">${manifes
 <section class="card"><h2>Listing</h2><p><strong>${item.summary}</strong></p>${item.description ? textBlock(item.description) : ''}
 <p class="muted small">Works with: ${v.min_product ? `${v.min_product} or later` : 'any version'} · What changed: ${v.notes ?? '—'} · Approved before: ${earlier.map((e) => e.version).join(', ') || 'none'}</p></section>
 </div><aside class="side">
-${v.status === 'in_review' ? html`<section class="card"><h2>Decision</h2>
-${form(ctx, `/review/versions/${v.id}`, html`${checklist.map((c) => html`<p>${checkbox(`check_${c.code}`, false, c.label)}</p>`)}
-${field('Note to the publisher (needed to refuse)', textarea('note', '', { rows: 4, max: 4000 }))}
-<p>${errors ? html`<span class="muted small">The checks found errors, so it can only be refused.</span>` : button('Approve', { name: 'decision', value: 'approve' })} ${button('Refuse', { kind: 'danger', name: 'decision', value: 'refuse' })}</p>`)}</section>`
+${v.status === 'in_review' ? html`<section class="card"><h2>Reviews</h2><ul class="stages">${stage.needed.map(reviewForm)}</ul></section>
+<section class="card"><h2>Final approval</h2><p class="muted small">${stage.approvals.length} of ${stage.approvalsNeeded}${stage.approvals.length ? html`: ${stage.approvals.map((a) => a.user_name).join(', ')}` : ''}</p>
+${approveWhy ? html`<p class="muted small">${approveWhy}</p>` : form(ctx, `/review/versions/${v.id}/approve`, html`${field('Note to the publisher', input('note', '', { max: 2000 }))}<p>${button(stage.approvals.length + 1 >= stage.approvalsNeeded ? 'Approve and publish' : 'Approve (first of two)')}</p>`)}</section>
+${who.may('items.review') && !who.member ? html`<section class="card"><h2>Send back</h2>${form(ctx, `/review/versions/${v.id}`, html`${field('Reason (the publisher reads it)', textarea('note', '', { rows: 3, max: 4000 }))}<p>${button('Refuse this version', { kind: 'danger', name: 'decision', value: 'refuse' })}</p>`)}</section>` : ''}`
     : html`<section class="card"><p>Decided ${when(ctx, v.decided_at)}${v.decision_note ? html`: ${v.decision_note}` : ''}</p></section>`}
 </aside></div>`,
       });
     });
+    // refuse at any stage (a reviewer outside the publisher)
     r.post('/review/versions/:id', need('items.review'), async (req, res) => {
       const ctx = req.ctx;
       const v = await db.get("SELECT * FROM item_versions WHERE id = ? AND status = 'in_review'", [int(req.params.id)]);
       if (!v) return notFound(ctx);
       const item = await db.get('SELECT * FROM items WHERE id = ?', [v.item_id]);
       const back = `/review/versions/${v.id}`;
+      if ((await whoFor(ctx, item)).member) return ctx.redirect(back, 'You belong to the publisher of this item.', 'error');
+      if (req.body.decision !== 'refuse') return ctx.redirect(back, 'Do the reviews, then the final approval.', 'error');
       const note = str(req.body.note, 4000);
-      const vars = { item: item.name, version: v.version, slug: item.slug, note };
-      if (req.body.decision === 'refuse') {
-        if (!note) return ctx.redirect(back, 'Say why, so the publisher can fix it.', 'error');
-        await db.update('item_versions', v.id, { status: 'refused', decided_by: ctx.user.id, decided_at: now(), decision_note: note });
-        await tellMembers(S, item.publisher_id, 'version.refused', vars);
-        await ctx.audit('version.refuse', 'item', item.id, { version: v.version, note });
-        return ctx.redirect('/review', `${item.name} ${v.version} refused; the publisher was told.`);
+      if (!note) return ctx.redirect(back, 'Say why, so the publisher can fix it.', 'error');
+      await refuse(ctx, v, item, note);
+      return ctx.redirect('/review', `${item.name} ${v.version} refused; the publisher was told.`);
+    });
+    async function refuse(ctx, v, item, note) {
+      await db.update('item_versions', v.id, { status: 'refused', decided_by: ctx.user.id, decided_at: now(), decision_note: note });
+      await tellMembers(S, item.publisher_id, 'version.refused', { item: item.name, version: v.version, slug: item.slug, note });
+      await ctx.audit('version.refuse', 'item', item.id, { version: v.version, note });
+    }
+
+    // one review: passed (every line of its checklist ticked) or changes needed (the version goes back to the publisher)
+    r.post('/review/versions/:id/review', need(), async (req, res) => {
+      const ctx = req.ctx;
+      const v = await db.get("SELECT * FROM item_versions WHERE id = ? AND status = 'in_review'", [int(req.params.id)]);
+      if (!v) return notFound(ctx);
+      const item = await db.get('SELECT * FROM items WHERE id = ?', [v.item_id]);
+      const back = `/review/versions/${v.id}`;
+      const kind = String(req.body.kind ?? '');
+      const { stage } = await stageFor(v);
+      const block = reviewBlock(await whoFor(ctx, item), stage, kind, { twoPerson: await twoPerson() });
+      if (block) return REVIEWS[kind] && !has(ctx.user, REVIEWS[kind].perm) ? res.status(403).end() : ctx.redirect(back, block, 'error');
+      const note = str(req.body.note, 4000);
+      if (req.body.verdict === 'changes') {
+        if (!note) return ctx.redirect(back, 'Say what to change, so the publisher can fix it.', 'error');
+        await db.insert('version_reviews', { version_id: v.id, kind, user_id: ctx.user.id, verdict: 'changes', note, at: now() });
+        await refuse(ctx, v, item, `${REVIEWS[kind].label}: ${note}`);
+        return ctx.redirect('/review', `${item.name} ${v.version} went back to the publisher.`);
       }
-      if (req.body.decision !== 'approve') return ctx.redirect(back, 'Choose Approve or Refuse.', 'error');
-      if (checkResults(v.checks).some((c) => c.level === 'error')) return ctx.redirect(back, 'The checks found errors; this version can only be refused.', 'error');
-      const missing = (await S.lists.items('review_checklist')).filter((c) => req.body[`check_${c.code}`] !== 'on');
+      if (req.body.verdict !== 'pass') return ctx.redirect(back, 'Choose Passed or Changes needed.', 'error');
+      if (checkResults(v.checks).some((c) => c.level === 'error')) return ctx.redirect(back, 'The checks found errors; this version can only go back.', 'error');
+      const list = await S.lists.items(REVIEWS[kind].list);
+      const missing = list.filter((c) => req.body[`check_${c.code}`] !== 'on');
       if (missing.length) return ctx.redirect(back, `Tick every line of the checklist first (${missing.length} left).`, 'error');
+      await db.insert('version_reviews', { version_id: v.id, kind, user_id: ctx.user.id, verdict: 'pass', note: note || null, checklist: list.map((c) => c.code), at: now() });
+      await ctx.audit('version.review', 'item', item.id, { version: v.version, kind });
+      const after = (await stageFor(v)).stage;
+      if (after.readyToApprove) {
+        for (const a of await reviewers(db, 'items.approve')) await S.mail.queue({ to: a.email, template: 'version.ready', locale: a.locale, vars: { item: item.name, version: v.version, lane: LANES[after.lane].label, id: v.id } });
+      }
+      return ctx.redirect(back, after.readyToApprove ? `${REVIEWS[kind].label} passed. All reviews are done: it waits for final approval.` : `${REVIEWS[kind].label} passed.`);
+    });
+
+    // final approval: when the version has as many approvals as its lane needs, it is approved and may go live
+    r.post('/review/versions/:id/approve', need(), async (req, res) => {
+      const ctx = req.ctx;
+      if (!has(ctx.user, 'items.approve')) return res.status(403).end();
+      const v = await db.get("SELECT * FROM item_versions WHERE id = ? AND status = 'in_review'", [int(req.params.id)]);
+      if (!v) return notFound(ctx);
+      const item = await db.get('SELECT * FROM items WHERE id = ?', [v.item_id]);
+      const back = `/review/versions/${v.id}`;
+      if (checkResults(v.checks).some((c) => c.level === 'error')) return ctx.redirect(back, 'The checks found errors; this version can only be refused.', 'error');
+      const { reviews, stage } = await stageFor(v);
+      const block = approveBlock(await whoFor(ctx, item), stage, reviews, { twoPerson: await twoPerson() });
+      if (block) return ctx.redirect(back, block, 'error');
+      const note = str(req.body.note, 2000);
+      await db.insert('version_approvals', { version_id: v.id, user_id: ctx.user.id, note: note || null, at: now() });
+      await ctx.audit('version.approval', 'item', item.id, { version: v.version, of: stage.approvalsNeeded });
+      if (stage.approvals.length + 1 < stage.approvalsNeeded) return ctx.redirect(back, 'Approved. A second person approves it too (Deep lane).');
       await db.update('item_versions', v.id, { status: 'approved', decided_by: ctx.user.id, decided_at: now(), decision_note: note || null });
       await refreshLive(db, item.id);
       const after = await db.get('SELECT live_version_id FROM items WHERE id = ?', [item.id]);
-      await tellMembers(S, item.publisher_id, 'version.approved', { ...vars, current: after.live_version_id === v.id ? ' and is now the current version in the store' : '' });
-      await ctx.audit('version.approve', 'item', item.id, { version: v.version });
+      await tellMembers(S, item.publisher_id, 'version.approved', { item: item.name, version: v.version, slug: item.slug, note, current: after.live_version_id === v.id ? ' and is now the current version in the store' : '' });
+      await ctx.audit('version.approve', 'item', item.id, { version: v.version, lane: stage.lane });
       const signAgain = item.kind === 'template' && after.live_version_id === v.id ? ' The template catalogue needs signing again to include it.' : '';
-      await ctx.redirect('/review', `${item.name} ${v.version} approved.${signAgain}`);
+      return ctx.redirect('/review', `${item.name} ${v.version} approved.${signAgain}`);
     });
 
     // ---- all items: withdraw and restore ----

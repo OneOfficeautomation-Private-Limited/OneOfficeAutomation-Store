@@ -20,7 +20,10 @@
         "publishers.apply": "all",
         "items.download": "all",
         "items.review": "all",
-        "catalogue.manage": "all"
+        "catalogue.manage": "all",
+        "reviews.technical": "all",
+        "reviews.content": "all",
+        "reviews.security": "all"
       }
     },
     {
@@ -37,6 +40,10 @@
         "items.download": "all",
         "items.review": "all",
         "catalogue.manage": "all",
+        "reviews.technical": "all",
+        "reviews.content": "all",
+        "reviews.security": "all",
+        "items.approve": "all",
         "admin.settings": "all",
         "admin.lists": "all",
         "admin.roles": "all",
@@ -83,6 +90,14 @@
       ]
     },
     {
+      "key": "items.approve",
+      "label": "Give the final approval of a reviewed version",
+      "group": "Review",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
       "key": "items.review",
       "label": "Review versions and reports",
       "group": "Review",
@@ -101,6 +116,30 @@
     {
       "key": "publishers.tier",
       "label": "Change a publisher's tier",
+      "group": "Review",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "reviews.content",
+      "label": "Do the content review of a version",
+      "group": "Review",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "reviews.security",
+      "label": "Do the security review of a version",
+      "group": "Review",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "reviews.technical",
+      "label": "Do the technical review of a version",
       "group": "Review",
       "scopes": [
         "all"
