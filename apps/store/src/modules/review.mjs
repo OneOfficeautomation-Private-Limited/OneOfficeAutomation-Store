@@ -13,11 +13,11 @@ import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
 import { has } from '@ooa-portals/portal-core/rbac.mjs';
 import { parseMultipart, dropTemp, showSize } from '@ooa-portals/portal-core/files.mjs';
 import { form, input, button, textarea, table, when, badge, checkbox } from '@ooa-portals/portal-core/ui.mjs';
-import { checkCatalogue, compareVersions } from '../lib/checks.mjs';
+import { checkCatalogue, checkTemplate, checkToolkit, compareVersions, sha256 } from '../lib/checks.mjs';
 import { writeZip } from '../lib/zip.mjs';
 import { KINDS, refreshLive, showChecks, checkResults } from './items.mjs';
 import { membersOf, reviewers } from './publishers.mjs';
-import { LANES, REVIEWS } from '../lib/trust.mjs';
+import { LANES, REVIEWS, undeclaredHosts, parseHosts } from '../lib/trust.mjs';
 import { stageOf, reviewBlock, approveBlock } from '../lib/stages.mjs';
 
 const feedPath = (S) => path.join(S.config.dataDir, 'catalogue', 'templates.json');
@@ -28,6 +28,42 @@ async function approvedTemplates(S) {
     FROM items i JOIN item_versions v ON v.id = i.live_version_id JOIN publishers p ON p.id = i.publisher_id
     WHERE i.kind = 'template' AND i.status = 'live' ORDER BY i.slug`);
   return rows.map((r) => ({ ...r, agents: JSON.parse(r.manifest || '{}').agents ?? [] }));
+}
+
+/**
+ * The nightly check: reads the file of every live item's current version again and runs today's checks on it (rules
+ * change, and a publisher's key can be replaced). A version that now has an error takes its item out of the store at
+ * once; the publisher and the security reviewers are told. Returns { scanned, suspended: [slug] }.
+ */
+export async function rescan(S) {
+  const db = S.db;
+  const rows = await db.all(`SELECT v.*, i.kind, i.slug, i.name AS item_name, i.publisher_id, i.declared_hosts, f.path AS file_path
+    FROM items i JOIN item_versions v ON v.id = i.live_version_id JOIN files f ON f.id = v.file_id WHERE i.status = 'live' ORDER BY i.id`);
+  const suspended = [];
+  for (const r of rows) {
+    let results;
+    let manifest = null;
+    const buf = await readFile(path.join(S.config.dataDir, 'files', r.file_path)).catch(() => null);
+    if (!buf) results = [{ level: 'error', text: 'The file is missing from the store.' }];
+    else if (sha256(buf) !== r.sha256) results = [{ level: 'error', text: 'The stored file changed after it was approved.' }];
+    else {
+      const p = await db.get('SELECT * FROM publishers WHERE id = ?', [r.publisher_id]);
+      ({ results, manifest } = r.kind === 'toolkit' ? checkToolkit(buf, p) : checkTemplate(buf));
+      const extra = undeclaredHosts(manifest?.hosts, parseHosts(r.declared_hosts));
+      if (extra.length) results.push({ level: 'warning', text: `Not on the listing's "Hosts it calls": ${extra.join(', ')}.` });
+    }
+    await db.update('item_versions', r.id, { checks: results, scanned_at: now(), ...(manifest ? { manifest } : {}) });
+    const errors = results.filter((c) => c.level === 'error');
+    if (!errors.length) continue;
+    const reason = `Suspended by the nightly check: ${errors[0].text}`;
+    await db.run("UPDATE items SET status = 'withdrawn', withdrawn_reason = ?, featured = 0 WHERE id = ?", [reason, r.item_id]);
+    await S.audit(null, 'item.suspend', 'item', r.item_id, { version: r.version, errors: errors.map((e) => e.text) });
+    const vars = { item: r.item_name, slug: r.slug, note: errors.map((e) => e.text).join('\n') };
+    await tellMembers(S, r.publisher_id, 'item.withdrawn', vars);
+    for (const rv of await reviewers(db, 'reviews.security')) await S.mail.queue({ to: rv.email, template: 'item.suspended', locale: rv.locale, vars });
+    suspended.push(r.slug);
+  }
+  return { scanned: rows.length, suspended };
 }
 
 async function tellMembers(S, publisherId, template, vars) {
@@ -65,7 +101,9 @@ export const reviewModule = {
     { key: 'reviews.security', label: 'Do the security review of a version', group: 'Review' },
     { key: 'items.approve', label: 'Give the final approval of a reviewed version', group: 'Review' },
   ],
+  jobs: [{ name: 'rescan', every: 86400000, run: async (S) => { if ((await S.settings.get('store.rescan')) !== false) await rescan(S); } }],
   settings: [
+    { key: 'store.rescan', value: true, label: 'Check every live item again each day, and suspend one that fails', group: 'Store', type: 'bool' },
     { key: 'store.two_person_rule', value: true, label: 'Two-person rule: whoever approves a version did not review it', group: 'Store', type: 'bool' },
   ],
   roles: [
@@ -124,6 +162,7 @@ export const reviewModule = {
     { key: 'version.approved', label: 'Version approved (to the publisher)', subject: 'Approved: {{item}} {{version}}', body: '{{item}} {{version}} is approved{{current}}.\n\n{{note}}\n\n{{site}}/items/{{slug}}\n' },
     { key: 'version.refused', label: 'Version refused (to the publisher)', subject: 'Not approved: {{item}} {{version}}', body: '{{item}} {{version}} was not approved.\n\nReason: {{note}}\n\nFix it and upload a new version: {{site}}/items/{{slug}}/edit\n' },
     { key: 'item.withdrawn', label: 'Item withdrawn by a reviewer (to the publisher)', subject: 'Withdrawn: {{item}}', body: 'A reviewer took {{item}} out of the store.\n\nReason: {{note}}\n\n{{site}}/items/{{slug}}/edit\n' },
+    { key: 'item.suspended', label: 'Item suspended by the nightly check (to security reviewers)', subject: 'Suspended: {{item}}', body: 'The nightly check took {{item}} out of the store:\n\n{{note}}\n\nLook at it, then put it back or leave it out: {{site}}/review/items\n' },
     { key: 'report.new', label: 'Item reported (to reviewers)', subject: 'Reported: {{item}}', body: 'Someone reported {{item}}: {{reason}}.\n\n{{details}}\n\n{{site}}/review/reports\n' },
   ],
   menu: (ctx) => (has(ctx.user, 'items.review') || has(ctx.user, 'items.approve') || has(ctx.user, 'publishers.review') ? [{ href: '/review', label: 'Review', group: 'Admin', order: 30, icon: 'check2' }] : []),

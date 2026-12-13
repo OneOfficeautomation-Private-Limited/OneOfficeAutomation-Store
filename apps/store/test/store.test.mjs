@@ -9,6 +9,7 @@ import { createApp } from '@ooa-portals/portal-core/app.mjs';
 import { hashPassword } from '@ooa-portals/portal-core/auth.mjs';
 import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
 import { modules } from '../src/modules/index.mjs';
+import { rescan } from '../src/modules/review.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
 import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions } from '../src/lib/checks.mjs';
 import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
@@ -728,4 +729,24 @@ test('review queue and reports in the page kit: filters, chips, the close form, 
   const o = await signedIn('o@other.test');
   assert.equal((await o.go('/review')).status, 403);
   assert.equal((await o.go('/review/reports')).status, 403);
+});
+
+test('nightly check: live versions are read again; one that now fails takes its item out and the people are told', async () => {
+  const first = await rescan(S);
+  assert.ok(first.scanned >= 3);
+  assert.deepEqual(first.suspended, []);
+  assert.ok((await db.get("SELECT v.scanned_at FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.slug = 'invoice-reader'")).scanned_at);
+  // the publisher's key is replaced: the toolkit signed with the old key no longer checks out
+  const other = keyPair();
+  const before = (await db.get('SELECT public_key FROM publishers WHERE id = ?', [P.pub])).public_key;
+  await db.run('UPDATE publishers SET public_key = ? WHERE id = ?', [other.pub, P.pub]);
+  const second = await rescan(S);
+  assert.deepEqual(second.suspended, ['excel']);
+  const item = await db.get("SELECT status, withdrawn_reason FROM items WHERE slug = 'excel'");
+  assert.equal(item.status, 'withdrawn');
+  assert.match(item.withdrawn_reason, /^Suspended by the nightly check: The signature does not check out/);
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'item.suspend'"));
+  assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'rev@x.test' AND subject = 'Suspended: Excel toolkit'"), 'security reviewers are told');
+  assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'm@acme.test' AND subject = 'Withdrawn: Excel toolkit'"), 'the publisher is told');
+  await db.run('UPDATE publishers SET public_key = ? WHERE id = ?', [before, P.pub]);
 });

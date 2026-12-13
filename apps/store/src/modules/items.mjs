@@ -109,6 +109,10 @@ export const itemsModule = {
     sql: (d) => (d === 'mysql'
       ? ['ALTER TABLE item_versions ADD COLUMN risk_score INTEGER NULL, ADD COLUMN lane VARCHAR(20) NULL, ADD COLUMN risk MEDIUMTEXT NULL']
       : ['ALTER TABLE item_versions ADD COLUMN risk_score INTEGER', 'ALTER TABLE item_versions ADD COLUMN lane TEXT', 'ALTER TABLE item_versions ADD COLUMN risk TEXT']),
+  }, {
+    // when the nightly check last read a version's file again (store phase 1)
+    id: '006',
+    sql: (d) => [d === 'mysql' ? 'ALTER TABLE item_versions ADD COLUMN scanned_at DATETIME NULL' : 'ALTER TABLE item_versions ADD COLUMN scanned_at TEXT'],
   }],
   permissions: [
     { key: 'items.download', label: 'Download templates and toolkits', group: 'Store' },
