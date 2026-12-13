@@ -14,6 +14,7 @@ import { parseMultipart, storeFiles, dropTemp, sendFile, showSize } from '@ooa-p
 import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox, heroFull, heroSlim, searchBox, tile, icon, shot, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
 import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
 import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
+import { parseHosts, HOST_OK, undeclaredHosts } from '../lib/trust.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
 export { KINDS };
@@ -96,6 +97,12 @@ export const itemsModule = {
     // category axes (store phase 1, 13 Dec 2026): core, apps, industry, region; an item may carry several codes of each
     id: '003',
     tables: [tbl('item_tags', { id: 'id', item_id: 'ref!', axis: 'str:20!', code: 'str:60!' }, { unique: [['item_id', 'axis', 'code']], indexes: [['axis', 'code']] })],
+  }, {
+    // declared needs (store phase 1): the hosts an item calls, the data it reads or changes, where its source is
+    id: '004',
+    sql: (d) => (d === 'mysql'
+      ? ['ALTER TABLE items ADD COLUMN declared_hosts TEXT NULL, ADD COLUMN declared_data TEXT NULL, ADD COLUMN source_url VARCHAR(300) NULL']
+      : ['ALTER TABLE items ADD COLUMN declared_hosts TEXT', 'ALTER TABLE items ADD COLUMN declared_data TEXT', 'ALTER TABLE items ADD COLUMN source_url TEXT']),
   }],
   permissions: [
     { key: 'items.download', label: 'Download templates and toolkits', group: 'Store' },
@@ -331,6 +338,9 @@ ${images.length ? html`<div class="gallery">${images.map((im) => html`<figure><a
 ${live ? html`<dt>File size</dt><dd>${showSize(Number(live.size))}</dd><dt>SHA-256</dt><dd class="mono small">${live.sha256}</dd>` : ''}
 <dt>Updated</dt><dd>${when(ctx, item.updated_at)}</dd>
 <dt>Works with</dt><dd>${live?.min_product ? `${live.min_product} or later` : 'Any version'}</dd>
+<dt>Calls</dt><dd>${item.declared_hosts ? html`<span class="mono small">${parseHosts(item.declared_hosts).join(', ')}</span>` : 'No outside hosts'}</dd>
+${item.declared_data ? html`<dt>Data it uses</dt><dd>${item.declared_data}</dd>` : ''}
+${item.source_url ? html`<dt>Source code</dt><dd><a href="${item.source_url}" rel="noopener nofollow">${item.source_url}</a></dd>` : ''}
 <dt>Licence</dt><dd>${licence}${item.licence_text ? html`<div class="pre small">${item.licence_text}</div>` : ''}</dd>
 ${item.kind === 'toolkit' && item.toolkit_id ? html`<dt>Toolkit id</dt><dd class="mono">${item.toolkit_id}</dd>` : ''}
 ${manifest?.agents ? html`<dt>Agents</dt><dd>${manifest.agents.length}</dd>` : ''}
@@ -463,7 +473,14 @@ ${field('Licence', select('licence', licences.map((l) => ({ value: l.code, label
 ${field('Licence terms (when Other)', textarea('licence_text', it.licence_text, { rows: 3, max: 4000 }))}
 ${field('Support', input('support', it.support, { required: true, max: 300, placeholder: 'https:// or an e-mail address' }), 'Where users get help with this item.')}
 ${field('More information', input('homepage', it.homepage, { max: 300, placeholder: 'https://' }))}
-</div></div><p>${button('Save')}</p>`);
+</div></div>
+<fieldset class="axis"><legend>What it needs <span class="muted small">Checked against the file; reviewers and buyers see it</span></legend><div class="cols"><div>
+${field('Hosts it calls', textarea('declared_hosts', it.declared_hosts, { rows: 3, max: 2000, placeholder: 'api.acme.com\n*.sharepoint.com' }), 'One per line. Every web address in the file must be on this list, or the version cannot be sent for review. *.name covers its sub-domains.')}
+</div><div>
+${field('Data it reads or changes', textarea('declared_data', it.declared_data, { rows: 3, max: 2000, placeholder: 'Reads invoices (PDF) from a mail box; writes rows to an Excel file.' }))}
+${field('Source code', input('source_url', it.source_url, { max: 300, placeholder: 'https:// repository or tag' }), 'Needed for the Deep review lane and to use the Fast lane. Reviewers may build from it.')}
+</div></div></fieldset>
+<p>${button('Save')}</p>`);
     }
     async function readListing(body, kind, p) {
       const { categories, licences } = await lists();
@@ -473,7 +490,11 @@ ${field('More information', input('homepage', it.homepage, { max: 300, placehold
         tags: str(body.tags, 300).toLowerCase() || null, licence: licences.some((l) => l.code === body.licence) ? body.licence : 'free-change',
         licence_text: str(body.licence_text, 4000) || null, support: str(body.support, 300), homepage: str(body.homepage, 300) || null,
         toolkit_id: kind === 'toolkit' ? str(body.toolkit_id, 120) : null,
+        declared_hosts: parseHosts(str(body.declared_hosts, 2000)).join('\n') || null, declared_data: str(body.declared_data, 2000) || null, source_url: str(body.source_url, 300) || null,
       };
+      const badHost = parseHosts(v.declared_hosts).find((h) => !HOST_OK.test(h));
+      if (badHost) return { problem: `"${badHost}" is not a host name (like api.acme.com or *.acme.com).` };
+      if (!urlOk(v.source_url)) return { problem: 'Source code must be an https:// address.' };
       if (!v.name || !v.summary) return { problem: 'Give a name and a one-sentence summary.' };
       if (!supportOk(v.support)) return { problem: 'Support must be an https:// address or an e-mail address.' };
       if (!urlOk(v.homepage)) return { problem: 'More information must be an https:// address.' };
@@ -568,6 +589,8 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       const checked = item.kind === 'toolkit' ? checkToolkit(buf, p) : checkTemplate(buf);
       const approvedNewer = (await db.all("SELECT version FROM item_versions WHERE item_id = ? AND status = 'approved'", [item.id])).some((v) => compareVersions(v.version, version) >= 0);
       if (approvedNewer) checked.results.push({ level: 'warning', text: 'An approved version has the same or a higher number; this one will not become the current version.' });
+      const notDeclared = undeclaredHosts(checked.manifest?.hosts, parseHosts(item.declared_hosts));
+      if (notDeclared.length) checked.results.push({ level: 'warning', text: `Not on the listing's "Hosts it calls": ${notDeclared.join(', ')}. Add them to the listing before sending it for review.` });
       const { kept, problems } = await storeFiles(S, [f], ctx.user.id);
       if (!kept.length) return ctx.redirect(back, problems.join(' ') || 'The file was refused.', 'error');
       const id = await db.insert('item_versions', {
@@ -589,6 +612,8 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (!v) return notFound(ctx);
       if (errorsIn(v.checks)) return ctx.redirect(`/items/${item.slug}/edit`, 'This version has errors and cannot be sent for review.', 'error');
       if (item.status === 'withdrawn') return ctx.redirect(`/items/${item.slug}/edit`, 'The item is withdrawn.', 'error');
+      const notDeclared = undeclaredHosts(JSON.parse(v.manifest || '{}').hosts, parseHosts(item.declared_hosts));
+      if (notDeclared.length) return ctx.redirect(`/items/${item.slug}/edit`, `Declare every host the file calls first (Listing, "Hosts it calls"): ${notDeclared.join(', ')}.`, 'error');
       await db.update('item_versions', v.id, { status: 'in_review', submitted_at: now() });
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
       for (const rv of await reviewers(db, 'items.review')) {

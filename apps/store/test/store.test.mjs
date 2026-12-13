@@ -11,6 +11,7 @@ import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
 import { modules } from '../src/modules/index.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
 import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions } from '../src/lib/checks.mjs';
+import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
 
 const quiet = { info() {}, warn() {}, error(m) { if (!/job /.test(m)) console.error(m); } };
 const PW = 'correct-horse-battery-9';
@@ -152,6 +153,14 @@ test('template checks: a clean export passes; typed passwords, changed content a
   assert.ok(checkTemplate(Buffer.from('<html>')).results.some((r) => /not JSON/.test(r.text)));
 });
 
+test('hosts and actions found in a template; example hosts do not count; declared hosts cover sub-domains', () => {
+  const t = checkTemplate(Buffer.from(JSON.stringify(bundle([flow('web', { url: 'https://API.acme.com:8443/v1', doc: 'see https://example.com/x and http://localhost/' })]))));
+  assert.deepEqual(t.manifest.hosts, ['api.acme.com']);
+  assert.deepEqual(t.manifest.actions, ['acme.excel/open', 'core/log']);
+  assert.deepEqual(undeclaredHosts(['api.acme.com', 'files.box.test2.com'], parseHosts('*.acme.com, https://files.box.test2.com/path')), []);
+  assert.deepEqual(undeclaredHosts(['acme.com', 'evil.com'], ['*.acme.com']), ['evil.com'], '*.acme.com covers acme.com, not other names');
+});
+
 test('toolkit checks: the publisher\'s signature must check out', () => {
   const pub = { slug: 'acme', public_key: acme.pub };
   assert.deepEqual(checkToolkit(jar('acme', acme.privateKey), pub).results.filter((r) => r.level === 'error'), []);
@@ -256,6 +265,24 @@ test('template: listing, upload with checks, review with checklist, then live an
   assert.equal(JSON.parse(await dl.text()).format, 'ooa.bundle');
   assert.equal((await db.get('SELECT downloads FROM items WHERE id = ?', [item.id])).downloads, 1);
   assert.equal((await db.get('SELECT COUNT(*) AS n FROM downloads WHERE user_id = ?', [P.other])).n, 1);
+});
+
+test('declared hosts: a version that calls an undeclared host cannot be sent for review until the listing names it', async () => {
+  const m = await signedIn('m@acme.test');
+  const listing = { name: 'Rate fetcher', summary: 'Fetches rates.', category: 'finance', licence: 'free-change', support: 'help@acme.test' };
+  await m.post('/publish/new/acme/template', { ...listing, slug: 'rate-fetcher' }, '/publish/new/acme/template');
+  assert.match(await m.flash('/items/rate-fetcher/edit'), /Next: upload/);
+  await m.upload('/items/rate-fetcher/versions', '/items/rate-fetcher/edit', { version: '1.0.0' }, JSON.stringify(bundle([flow('rates', { url: 'https://rates.bank.test2.com/today' })])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'rate-fetcher'");
+  assert.ok(JSON.parse(v.checks).some((c) => c.level === 'warning' && /rates\.bank\.test2\.com/.test(c.text)), 'a warning at upload');
+  await m.post(`/items/rate-fetcher/versions/${v.id}/submit`, {}, '/items/rate-fetcher/edit');
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'draft', 'blocked at sending');
+  assert.equal((await m.post('/items/rate-fetcher/edit', { ...listing, declared_hosts: 'not a host!' }, '/items/rate-fetcher/edit')).status, 303);
+  assert.equal((await db.get("SELECT declared_hosts FROM items WHERE slug = 'rate-fetcher'")).declared_hosts, null, 'a bad host name is refused');
+  await m.post('/items/rate-fetcher/edit', { ...listing, declared_hosts: 'https://rates.bank.test2.com/\napi.other.test2.com', declared_data: 'Reads exchange rates.', source_url: 'https://git.acme.test/rates' }, '/items/rate-fetcher/edit');
+  assert.equal((await db.get("SELECT declared_hosts FROM items WHERE slug = 'rate-fetcher'")).declared_hosts, 'api.other.test2.com\nrates.bank.test2.com');
+  await m.post(`/items/rate-fetcher/versions/${v.id}/submit`, {}, '/items/rate-fetcher/edit');
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
 });
 
 test('access: another member cannot manage the item; a refused publisher cannot publish', async () => {

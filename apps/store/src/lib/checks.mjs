@@ -9,6 +9,7 @@
 // Each check gives results [{ level: 'error' | 'warning' | 'info', text }]; any error stops the version being sent for review.
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { readZip, ZipError } from './zip.mjs';
+import { hostsIn } from './trust.mjs';
 
 export const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 
@@ -73,6 +74,8 @@ export function checkTemplate(buf) {
   if (bundle.agents.length > 200) err('The bundle holds more than 200 agents.');
   const agents = [];
   const toolkits = new Set();
+  const actions = new Set();
+  const hosts = new Set();
   for (const a of bundle.agents) {
     const label = typeof a?.path === 'string' ? a.path : '(no path)';
     if (typeof a?.path !== 'string' || !a.path || typeof a.content !== 'string') { err(`Agent ${label}: path or content missing.`); continue; }
@@ -87,14 +90,17 @@ export function checkTemplate(buf) {
       if (v && typeof v.default === 'string' && v.default && SECRET_NAME.test(String(v.name))) err(`Agent ${label}: variable $${v.name} has a secret-looking default value. Make it a credential from the vault.`);
     }
     for (const t of toolkitsOf(flow)) toolkits.add(t);
+    for (const s of stepsOf(flow)) actions.add(s.action);
+    for (const h of hostsIn(a.content)) hosts.add(h);
     agents.push({ path: a.path, name: a.name ?? flow.name ?? a.path, version: a.version, sha256: a.sha256, includedAs: a.included_as ?? 'chosen' });
   }
   if (bundle.agents.every((a) => typeof a?.path === 'string') && bundleChecksum(bundle.agents) !== bundle.checksum) err('The bundle checksum does not match: the file was changed after export. Export it again.');
   const docProcesses = Array.isArray(bundle.document_processes) ? bundle.document_processes.length : 0;
   info(`${agents.length} agent${agents.length === 1 ? '' : 's'}${docProcesses ? `, ${docProcesses} document process${docProcesses === 1 ? '' : 'es'}` : ''}.`);
   if (toolkits.size) info(`Toolkits used: ${[...toolkits].join(', ')}.`);
+  info(hosts.size ? `Calls these hosts: ${[...hosts].sort().join(', ')}.` : 'Calls no web address written in its steps.');
   if (docProcesses) warn('Document processes are kept in the download, but the signed catalogue (Get from Store) carries the agents only for now.');
-  return { results, manifest: { agents, toolkits: [...toolkits], documentProcesses: docProcesses, source: String(bundle.source ?? '').slice(0, 200) }, bundle };
+  return { results, manifest: { agents, toolkits: [...toolkits], documentProcesses: docProcesses, source: String(bundle.source ?? '').slice(0, 200), actions: [...actions].sort(), hosts: [...hosts].sort() }, bundle };
 }
 
 /** A publisher key as `ooa toolkit keygen` writes it (Base64 X.509 Ed25519), or null. */
@@ -138,7 +144,14 @@ export function checkToolkit(buf, publisher) {
   const classes = entries.filter((e) => e.name.endsWith('.class')).length;
   info(`${classes} class file${classes === 1 ? '' : 's'}, ${entries.length} entries.`);
   if (entries.some((e) => /\.(exe|dll|so|dylib|bat|cmd|ps1|sh)$/i.test(e.name))) warn('The jar holds programs or scripts besides Java classes. Check them in review.');
-  return { results, manifest: { class: cls, publisher: d.publisher, digest: d.digest, classes } };
+  // web addresses written in the classes and resources (a class file keeps its strings as plain text)
+  const hosts = new Set();
+  for (const e of entries) {
+    if (e.size > 8 * 1048576 || /\.(png|jpe?g|gif|ico|woff2?)$/i.test(e.name)) continue;
+    try { for (const h of hostsIn(e.read().toString('latin1'))) hosts.add(h); } catch { /* an entry that does not read: the zip checks above report it */ }
+  }
+  info(hosts.size ? `Web addresses in the jar: ${[...hosts].sort().join(', ')}.` : 'No web address written in the jar.');
+  return { results, manifest: { class: cls, publisher: d.publisher, digest: d.digest, classes, hosts: [...hosts].sort() } };
 }
 
 /**
