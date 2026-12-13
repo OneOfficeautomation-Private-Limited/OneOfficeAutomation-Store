@@ -12,7 +12,7 @@ import { now, table as tbl } from '@ooa-portals/portal-core/db.mjs';
 import { has } from '@ooa-portals/portal-core/rbac.mjs';
 import { parseMultipart, storeFiles, dropTemp, sendFile, showSize } from '@ooa-portals/portal-core/files.mjs';
 import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox, heroFull, heroSlim, searchBox, tile, icon, shot, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
-import { KINDS, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
+import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
 import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
@@ -92,6 +92,10 @@ export const itemsModule = {
     sql: (d) => (d === 'mysql'
       ? ['ALTER TABLE items ADD COLUMN featured TINYINT(1) NOT NULL DEFAULT 0, ADD COLUMN featured_at DATETIME NULL', 'CREATE INDEX ix_items_featured_status ON items (featured, status)']
       : ['ALTER TABLE items ADD COLUMN featured INTEGER NOT NULL DEFAULT 0', 'ALTER TABLE items ADD COLUMN featured_at TEXT', 'CREATE INDEX IF NOT EXISTS ix_items_featured_status ON items (featured, status)']),
+  }, {
+    // category axes (store phase 1, 13 Dec 2026): core, apps, industry, region; an item may carry several codes of each
+    id: '003',
+    tables: [tbl('item_tags', { id: 'id', item_id: 'ref!', axis: 'str:20!', code: 'str:60!' }, { unique: [['item_id', 'axis', 'code']], indexes: [['axis', 'code']] })],
   }],
   permissions: [
     { key: 'items.download', label: 'Download templates and toolkits', group: 'Store' },
@@ -111,6 +115,22 @@ export const itemsModule = {
       items: ['Finance', 'Human resources', 'Sales', 'Customer service', 'IT', 'Operations', 'Documents', 'Other'].map((l) => ({ code: slugify(l), label: l })),
     },
     {
+      name: 'store_core', label: 'Store categories: core', help: 'What an item works with in every company. Items may have several.',
+      items: ['Excel', 'E-mail', 'Files and folders', 'PDF', 'Data and databases', 'AI', 'Web browser', 'Desktop apps'].map((l) => ({ code: slugify(l), label: l })),
+    },
+    {
+      name: 'store_apps', label: 'Store categories: apps', help: 'Business apps an item connects to. Items may have several.',
+      items: ['ERP', 'CRM', 'Microsoft 365', 'Google Workspace', 'Tally', 'Zoho', 'ServiceNow'].map((l) => ({ code: slugify(l), label: l })),
+    },
+    {
+      name: 'store_industries', label: 'Store categories: industry', help: 'Industries an item is made for. Items may have several or none.',
+      items: ['Banking and insurance', 'Manufacturing', 'Healthcare', 'Retail', 'Logistics', 'Public sector'].map((l) => ({ code: slugify(l), label: l })),
+    },
+    {
+      name: 'store_regions', label: 'Store categories: region and law', help: 'Rules of one country or region an item follows.',
+      items: ['India: GST e-invoice', 'India: e-way bill', 'Gulf: VAT', 'Arabic documents'].map((l) => ({ code: slugify(l), label: l })),
+    },
+    {
       name: 'store_licences', label: 'Licences for items',
       items: [
         { code: 'free-change', label: 'Free to use and change' },
@@ -128,10 +148,24 @@ export const itemsModule = {
     { href: '/items?kind=toolkit', label: 'Toolkits', group: 'Browse', public: true, order: 12, icon: 'box' },
     ...(ctx.user && (has(ctx.user, 'publishers.apply') || has(ctx.user, 'items.publish')) ? [{ href: '/publish', label: 'Publish', group: 'My items', order: 20, icon: 'upload' }] : []),
   ],
-  setupLinks: () => [{ group: 'Store', href: '/admin/lists', label: 'Categories and licences (Lists)', perm: 'admin.lists' }],
+  setupLinks: () => [{ group: 'Store', href: '/admin/lists', label: 'Categories (area, core, apps, industry, region) and licences (Lists)', perm: 'admin.lists' }],
   routes(r, S) {
     const db = S.db;
     const lists = async () => ({ categories: await S.lists.items('store_categories'), licences: await S.lists.items('store_licences') });
+    /** Every axis with its codes: [{ axis, label, help, items: [{ code, label }] }]. */
+    const axes = async () => Promise.all(AXES.map(async (a) => ({ ...a, items: await S.lists.items(a.list) })));
+    /** The codes an item carries, by axis: { core: Set, ... } */
+    const tagsOf = async (itemId) => {
+      const out = Object.fromEntries(AXES.map((a) => [a.axis, new Set()]));
+      for (const t of await db.all('SELECT axis, code FROM item_tags WHERE item_id = ?', [itemId])) out[t.axis]?.add(t.code);
+      return out;
+    };
+    /** The ticked codes of a listing form, only codes the lists hold. */
+    const readTags = async (body) => (await axes()).flatMap((a) => a.items.filter((c) => body[`ax_${a.axis}_${c.code}`] === 'on').map((c) => ({ axis: a.axis, code: c.code })));
+    const saveTags = async (itemId, tags) => {
+      await db.run('DELETE FROM item_tags WHERE item_id = ?', [itemId]);
+      for (const t of tags) await db.insert('item_tags', { item_id: itemId, ...t });
+    };
 
     // ---- home and browse ----
     const areaCounts = async () => new Map((await db.all("SELECT category, COUNT(*) AS n FROM items WHERE status = 'live' GROUP BY category")).map((c) => [c.category, Number(c.n)]));
@@ -169,6 +203,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
       const { categories } = await lists();
       const counts = await areaCounts();
+      const used = new Set((await db.all("SELECT DISTINCT t.axis, t.code FROM item_tags t JOIN items i ON i.id = t.item_id WHERE i.status = 'live'")).map((t) => `${t.axis}:${t.code}`));
       const pubs = await db.all("SELECT p.slug, p.name, COUNT(i.id) AS n FROM publishers p JOIN items i ON i.publisher_id = p.id AND i.status = 'live' WHERE p.status = 'approved' GROUP BY p.slug, p.name ORDER BY p.name");
       // product versions the live items ask for; an address with another valid version (?product=0.1.0) keeps working
       const mins = (await db.all("SELECT DISTINCT v.min_product FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.status = 'live' AND v.min_product IS NOT NULL")).map((x) => x.min_product).filter((v) => VERSION_RE.test(v));
@@ -178,6 +213,8 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const filters = [
         { name: 'kind', label: 'Type', options: Object.entries(KINDS).map(([value, label]) => ({ value, label: `${label}s` })) },
         { name: 'category', label: 'Area', options: categories.map((c) => ({ value: c.code, label: c.label })) },
+        // an axis shows as a filter once a live item carries one of its codes
+        ...(await axes()).map((a) => ({ name: a.axis, label: a.label, options: a.items.filter((c) => used.has(`${a.axis}:${c.code}`)).map((c) => ({ value: c.code, label: c.label })) })).filter((x) => x.options.length),
         ...(pubs.length ? [{ name: 'publisher', label: 'Publisher', options: pubs.map((p) => ({ value: p.slug, label: p.name })) }] : []),
         ...(mins.length ? [{ name: 'product', label: 'Works with version', options: mins.map((v) => ({ value: v, label: v })) }] : []),
       ];
@@ -193,6 +230,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
         if (f.kind && skip !== 'kind') { where.push('i.kind = ?'); args.push(f.kind); }
         if (f.category && skip !== 'category') { where.push('i.category = ?'); args.push(f.category); }
         if (f.publisher) { where.push('p.slug = ?'); args.push(f.publisher); }
+        for (const a of AXES) if (f[a.axis]) { where.push('EXISTS (SELECT 1 FROM item_tags t WHERE t.item_id = i.id AND t.axis = ? AND t.code = ?)'); args.push(a.axis, f[a.axis]); }
         return { sql: where.join(' AND '), args };
       };
       const fits = (i) => !f.product || !i.min_product || compareVersions(i.min_product, f.product) <= 0;
@@ -262,6 +300,8 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const licence = await S.lists.label('store_licences', item.licence);
       const support = /^https:/.test(item.support) ? html`<a href="${item.support}" rel="noopener nofollow">${item.support}</a>` : html`<a href="mailto:${item.support}">${item.support}</a>`;
       const area = item.category_label ?? item.category;
+      const tags = await tagsOf(item.id);
+      const tagRows = (await axes()).map((a) => ({ ...a, chosen: a.items.filter((c) => tags[a.axis].has(c.code)) })).filter((a) => a.chosen.length);
       const download = live && item.status === 'live' ? `/items/${item.slug}/versions/${live.version}/download` : null;
       render(ctx, {
         title: item.name, wide: true,
@@ -295,6 +335,7 @@ ${live ? html`<dt>File size</dt><dd>${showSize(Number(live.size))}</dd><dt>SHA-2
 ${item.kind === 'toolkit' && item.toolkit_id ? html`<dt>Toolkit id</dt><dd class="mono">${item.toolkit_id}</dd>` : ''}
 ${manifest?.agents ? html`<dt>Agents</dt><dd>${manifest.agents.length}</dd>` : ''}
 ${manifest?.toolkits?.length ? html`<dt>Needs toolkits</dt><dd class="mono small">${manifest.toolkits.join(', ')}</dd>` : ''}
+${tagRows.map((a) => html`<dt>${a.label}</dt><dd>${a.chosen.map((c, n) => html`${n ? ', ' : ''}<a href="/items?${a.axis}=${c.code}">${c.label}</a>`)}</dd>`)}
 ${item.tags ? html`<dt>Tags</dt><dd>${item.tags}</dd>` : ''}
 <dt>Support</dt><dd>${support}</dd>
 ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener nofollow">${item.homepage}</a></dd>` : ''}
@@ -391,19 +432,23 @@ ${field('What you will publish', textarea('about', '', { rows: 4, max: 4000 }))}
       if (!p || !KINDS[kind]) return notFound(ctx);
       if (!(await canPublishFor(ctx, p.id))) return forbidden(ctx);
       const back = `/publish/new/${p.slug}/${kind}`;
-      const { values, problem } = await readListing(req.body, kind, p);
+      const { values, tags, problem } = await readListing(req.body, kind, p);
       if (problem) return ctx.redirect(back, problem, 'error');
       const slug = str(req.body.slug, 60).toLowerCase() || slugify(values.name);
       if (!SLUG_RE.test(slug)) return ctx.redirect(back, 'The address name needs 2-60 lower-case letters, digits and -.', 'error');
       if (await db.get('SELECT id FROM items WHERE slug = ?', [slug])) return ctx.redirect(back, `The address name "${slug}" is taken. Choose another.`, 'error');
       if (kind === 'toolkit' && await db.get('SELECT id FROM items WHERE toolkit_id = ?', [values.toolkit_id])) return ctx.redirect(back, `Toolkit ${values.toolkit_id} already has an item; add a version to it instead.`, 'error');
       const id = await db.insert('items', { ...values, slug, kind, publisher_id: p.id, status: 'draft', downloads: 0, created_by: ctx.user.id, created_at: now(), updated_at: now() });
+      await saveTags(id, tags);
       await ctx.audit('item.create', 'item', id, { slug, kind });
       await ctx.redirect(`/items/${slug}/edit`, 'Item made. Next: upload the first version.');
     });
 
     async function listingForm(ctx, action, it, p) {
       const { categories, licences } = await lists();
+      const chosen = it.id ? await tagsOf(it.id) : Object.fromEntries(AXES.map((a) => [a.axis, new Set()]));
+      const axisBoxes = (await axes()).filter((a) => a.items.length).map((a) => html`<fieldset class="axis"><legend>${a.label} <span class="muted small">${a.help}</span></legend>
+${a.items.map((c) => checkbox(`ax_${a.axis}_${c.code}`, chosen[a.axis].has(c.code), c.label))}</fieldset>`);
       return form(ctx, action, html`<div class="cols"><div>
 ${field('Name', input('name', it.name, { required: true, max: 120 }))}
 ${it.id ? '' : field('Address name', input('slug', '', { max: 60, placeholder: 'empty: made from the name' }), 'Part of the address: /items/<name>. Cannot change later.')}
@@ -411,7 +456,8 @@ ${field('In one sentence', input('summary', it.summary, { required: true, max: 3
 ${field('Description', textarea('description', it.description, { rows: 10, max: 20000 }), 'What it does, what it needs (toolkits, credentials, files), how to set it up. Plain text; https links work.')}
 </div><div>
 ${it.kind === 'toolkit' ? field('Toolkit id', input('toolkit_id', it.toolkit_id, { required: true, max: 120, placeholder: `${p.slug}.something` }), 'As in the toolkit class (@OoaPackage id). The product checks it on install.') : ''}
-${field('Category', select('category', categories.map((c) => ({ value: c.code, label: c.label })), it.category))}
+${field('Area', select('category', categories.map((c) => ({ value: c.code, label: c.label })), it.category), 'The business function it serves.')}
+${axisBoxes}
 ${field('Tags', input('tags', it.tags, { max: 300, placeholder: 'invoices, excel, sap' }))}
 ${field('Licence', select('licence', licences.map((l) => ({ value: l.code, label: l.label })), it.licence))}
 ${field('Licence terms (when Other)', textarea('licence_text', it.licence_text, { rows: 3, max: 4000 }))}
@@ -433,7 +479,7 @@ ${field('More information', input('homepage', it.homepage, { max: 300, placehold
       if (!urlOk(v.homepage)) return { problem: 'More information must be an https:// address.' };
       if (v.licence === 'other' && !v.licence_text) return { problem: 'Give the licence terms, or choose a licence from the list.' };
       if (kind === 'toolkit' && !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(v.toolkit_id ?? '')) return { problem: `The toolkit id looks like ${p.slug}.name (lower-case, with a dot).` };
-      return { values: v };
+      return { values: v, tags: await readTags(body) };
     }
 
     // ---- manage an item ----
@@ -489,12 +535,13 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (miss) return notFound(ctx);
       if (deny) return forbidden(ctx);
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
-      const { values, problem } = await readListing(req.body, item.kind, p);
+      const { values, tags, problem } = await readListing(req.body, item.kind, p);
       if (problem) return ctx.redirect(`/items/${item.slug}/edit`, problem, 'error');
       if (item.kind === 'toolkit' && values.toolkit_id !== item.toolkit_id && await db.get('SELECT id FROM items WHERE toolkit_id = ? AND id <> ?', [values.toolkit_id, item.id])) {
         return ctx.redirect(`/items/${item.slug}/edit`, `Toolkit ${values.toolkit_id} already has an item.`, 'error');
       }
       await db.update('items', item.id, { ...values, updated_at: now() });
+      await saveTags(item.id, tags);
       await ctx.audit('item.update', 'item', item.id);
       await ctx.redirect(`/items/${item.slug}/edit`, 'Saved.');
     });
@@ -605,7 +652,7 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       await ctx.audit('item.withdraw', 'item', item.id, { reason, by: 'publisher' });
       await ctx.redirect(`/items/${item.slug}/edit`, 'Withdrawn.');
     });
-    // checkbox and raw are kept for pages that other modules render with these helpers
-    void checkbox; void raw;
+    // raw is kept for pages that other modules render with these helpers
+    void raw;
   },
 };

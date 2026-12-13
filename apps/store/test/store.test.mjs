@@ -202,8 +202,11 @@ test('publisher tier: only a person with publishers.tier changes it, only to an 
 
 test('template: listing, upload with checks, review with checklist, then live and downloadable', async () => {
   const m = await signedIn('m@acme.test');
-  const made = await m.post('/publish/new/acme/template', { name: 'Invoice reader', slug: 'invoice-reader', summary: 'Reads invoices into Excel.', category: 'finance', licence: 'free-change', support: 'help@acme.test', description: 'Long text' }, '/publish/new/acme/template');
+  const made = await m.post('/publish/new/acme/template', { name: 'Invoice reader', slug: 'invoice-reader', summary: 'Reads invoices into Excel.', category: 'finance', licence: 'free-change', support: 'help@acme.test', description: 'Long text', ax_core_excel: 'on', ax_core_pdf: 'on', 'ax_region_india-gst-e-invoice': 'on', ax_core_nonsense: 'on' }, '/publish/new/acme/template');
   assert.equal(made.headers.get('location'), '/items/invoice-reader/edit');
+  // the category axes: only codes of the lists are kept
+  const inv = await db.get("SELECT id FROM items WHERE slug = 'invoice-reader'");
+  assert.deepEqual((await db.all('SELECT axis, code FROM item_tags WHERE item_id = ? ORDER BY axis, code', [inv.id])).map((t) => `${t.axis}:${t.code}`), ['core:excel', 'core:pdf', 'region:india-gst-e-invoice']);
   assert.equal((await fetch(`${base}/items/invoice-reader`)).status, 404, 'a draft is not public');
   // an upload with a typed password is kept as a draft with errors and cannot be sent
   const bad = await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '1.0.0', min_product: '0.2.0' }, JSON.stringify(bundle([flow('x', { password: 'typed' })])), 'b.json');
@@ -505,6 +508,12 @@ test('browse list in the page kit: filters in the address, numbering on page 2, 
   const h4 = await (await fetch(`${base}/items?q=kitlist&sort=popular`)).text();
   assert.ok(h4.indexOf('Kitlist item 29') < h4.indexOf('Kitlist item 28'), 'most downloaded first');
   assert.match(await (await fetch(`${base}/items?q=kitlist&category=nonsense`)).text(), /of 30/, 'an unknown value is ignored');
+  // a category axis: a filter once a live item carries a code; the item page links to it
+  for (const i of [1, 2, 4]) await db.insert('item_tags', { item_id: (await db.get('SELECT id FROM items WHERE slug = ?', [`kit-item-${i}`])).id, axis: 'app', code: 'tally' });
+  const h5 = await (await fetch(`${base}/items?q=kitlist&app=tally`)).text();
+  assert.match(h5, /Showing 1–3 of 3/);
+  assert.match(h5, /class="ok-chip">Apps: Tally/);
+  assert.match(await (await fetch(`${base}/items/kit-item-1`)).text(), /<dt>Apps<\/dt><dd><a href="\/items\?app=tally">Tally<\/a>/);
 });
 
 test('review lists in the page kit; Who has access for administrators only', async () => {

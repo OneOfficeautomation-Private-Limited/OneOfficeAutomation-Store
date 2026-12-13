@@ -6,6 +6,15 @@ import { tierLabel } from './trust.mjs';
 
 export const KINDS = { template: 'Template', toolkit: 'Toolkit' };
 
+/** The category axes besides the area (store_categories, the business function): each is an editable list, and an item
+ *  may sit under several codes of each. Adding a code under Setup > Lists needs no release. */
+export const AXES = [
+  { axis: 'core', list: 'store_core', label: 'Core', help: 'What it works with in every company' },
+  { axis: 'app', list: 'store_apps', label: 'Apps', help: 'The business apps it connects to' },
+  { axis: 'industry', list: 'store_industries', label: 'Industry', help: 'Made for one industry' },
+  { axis: 'region', list: 'store_regions', label: 'Region and law', help: 'Rules of one country or region' },
+];
+
 /** Icon and description of the starting areas; areas added under Setup > Lists get the grid icon and no line. */
 const AREAS = {
   finance: ['coin', 'Invoices, payments, month-end'],
