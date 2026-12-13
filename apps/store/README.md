@@ -37,6 +37,10 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
 1. **Publisher.** A reviewer approves a publisher with a **tier**: ONEOFFICEAUTOMATION (first party), Certified partner,
    Technology vendor, Customer, Community developer, Private publisher. Only the tiers in the setting `store.open_tiers`
    can be given (first party and certified partners at launch); `publishers.tier` changes it later.
+   A **private publisher** belongs to one customer organisation, chosen when it is approved: its items are seen,
+   reported and downloaded only by that organisation's people (and the store's staff), never appear in the public
+   catalogue, and carry a "Your company only" badge. Private is open by default; a tier change cannot make a
+   publisher private or public.
 2. **Listing.** Name, area and the **category axes** (core, apps, industry, region and law: lists under Setup > Lists),
    and **what it needs**: the hosts it calls, the data it uses, and where its source code is.
 3. **Automatic checks** (below). They also list the web addresses in the file; one the listing does not declare stops
@@ -114,7 +118,6 @@ Single sign-on with oneofficeautomation.com (`SSO=on` and the `SSO_*` values, se
 
 ## Later
 
-- "Get from Store" inside the product (a separate list of changes in the Platform).
 - Phase 2: building from source, a test matrix across product versions, an AI summary of what an item does, customer
-  and community publishers, ratings, private catalogues.
+  and community publishers, ratings.
 - Phase 3: paid items (pricing, Razorpay Route, ledger, GST invoices, payouts, promotions), as decided on 13 Dec 2026.

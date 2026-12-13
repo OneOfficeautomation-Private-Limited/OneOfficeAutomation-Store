@@ -19,6 +19,7 @@ import { KINDS, refreshLive, showChecks, checkResults } from './items.mjs';
 import { membersOf, reviewers } from './publishers.mjs';
 import { LANES, REVIEWS, undeclaredHosts, parseHosts } from '../lib/trust.mjs';
 import { stageOf, reviewBlock, approveBlock } from '../lib/stages.mjs';
+import { publicOnly, visibleWhere } from '../lib/visibility.mjs';
 
 const feedPath = (S) => path.join(S.config.dataDir, 'catalogue', 'templates.json');
 
@@ -26,7 +27,7 @@ const feedPath = (S) => path.join(S.config.dataDir, 'catalogue', 'templates.json
 async function approvedTemplates(S) {
   const rows = await S.db.all(`SELECT i.slug, i.name, i.summary, i.category, v.version, v.min_product, v.manifest, v.file_id, p.name AS publisher_name
     FROM items i JOIN item_versions v ON v.id = i.live_version_id JOIN publishers p ON p.id = i.publisher_id
-    WHERE i.kind = 'template' AND i.status = 'live' ORDER BY i.slug`);
+    WHERE i.kind = 'template' AND i.status = 'live' AND ${publicOnly('i')} ORDER BY i.slug`);
   return rows.map((r) => ({ ...r, agents: JSON.parse(r.manifest || '{}').agents ?? [] }));
 }
 
@@ -187,10 +188,11 @@ export const reviewModule = {
     const mayActOnVersions = (u) => has(u, 'items.review') || has(u, 'items.approve');
 
     // ---- reports (any signed-in person) ----
-    const liveItem = (slug) => db.get("SELECT * FROM items WHERE slug = ? AND status = 'live'", [str(slug, 60)]);
+    // a private item may be reported by the people of its organisation only
+    const liveItem = (slug, user) => { const vis = visibleWhere(user); return db.get(`SELECT i.* FROM items i WHERE i.slug = ? AND i.status = 'live' AND ${vis.sql}`, [str(slug, 60), ...vis.args]); };
     r.get('/items/:slug/report', need(), async (req, res) => {
       const ctx = req.ctx;
-      const item = await liveItem(req.params.slug);
+      const item = await liveItem(req.params.slug, ctx.user);
       if (!item) return notFound(ctx);
       const reasons = await S.lists.items('report_reasons');
       render(ctx, {
@@ -203,7 +205,7 @@ ${field('Details', textarea('details', '', { rows: 6, max: 4000 }), 'What you sa
     });
     r.post('/items/:slug/report', need(), async (req, res) => {
       const ctx = req.ctx;
-      const item = await liveItem(req.params.slug);
+      const item = await liveItem(req.params.slug, ctx.user);
       if (!item) return notFound(ctx);
       const reasons = await S.lists.items('report_reasons');
       const reason = reasons.some((x) => x.code === req.body.reason) ? req.body.reason : 'other';
@@ -614,7 +616,7 @@ ${form(ctx, '/review/catalogue', html`${field('templates.json', html`<input type
     r.get('/catalogue/toolkits.json', async (req, res) => {
       const rows = await db.all(`SELECT i.slug, i.name, i.summary, i.toolkit_id, p.slug AS publisher, p.public_key, v.version, v.min_product, v.sha256, v.size, v.decided_at
         FROM items i JOIN publishers p ON p.id = i.publisher_id JOIN item_versions v ON v.id = i.live_version_id
-        WHERE i.kind = 'toolkit' AND i.status = 'live' ORDER BY i.toolkit_id`);
+        WHERE i.kind = 'toolkit' AND i.status = 'live' AND ${publicOnly('i')} ORDER BY i.toolkit_id`);
       const base = S.config.baseUrl.replace(/\/$/, '');
       const body = {
         format: 'ooa-toolkits-1', generated: `${now().replace(' ', 'T')}Z`,

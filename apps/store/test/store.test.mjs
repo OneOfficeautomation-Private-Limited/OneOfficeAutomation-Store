@@ -240,7 +240,7 @@ test('publisher tier: only a person with publishers.tier changes it, only to an 
   assert.equal((await db.get('SELECT tier FROM publishers WHERE id = ?', [P.pub])).tier, 'customer');
   assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'publisher.tier' AND object_id = ?", [String(P.pub)]));
   await ad.post(`/review/publishers/${P.pub}/tier`, { tier: 'certified-partner' }, `/review/publishers/${P.pub}`);
-  await S.settings.set('store.open_tiers', 'first-party,certified-partner');
+  await S.settings.set('store.open_tiers', 'first-party,certified-partner,private');
 });
 
 test('template: listing, upload with checks, review with checklist, then live and downloadable', async () => {
@@ -749,4 +749,56 @@ test('nightly check: live versions are read again; one that now fails takes its 
   assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'rev@x.test' AND subject = 'Suspended: Excel toolkit'"), 'security reviewers are told');
   assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'm@acme.test' AND subject = 'Withdrawn: Excel toolkit'"), 'the publisher is told');
   await db.run('UPDATE publishers SET public_key = ? WHERE id = ?', [before, P.pub]);
+});
+
+test('private catalogue: a private publisher of an organisation; only its people see, report and download its items', async () => {
+  const org = await db.insert('organisations', { name: 'Contoso Test Ltd', kind: 'customer', status: 'active', created_at: now(), direct_tickets: 0 });
+  const other = await db.insert('organisations', { name: 'Fabrikam Test Ltd', kind: 'customer', status: 'active', created_at: now(), direct_tickets: 0 });
+  P.cust = await person('owner@contoso.test', 'member', ['member']);
+  P.colleague = await person('colleague@contoso.test', 'member', ['member']);
+  P.outsider = await person('someone@fabrikam.test', 'member', ['member']);
+  await db.run('UPDATE users SET org_id = ? WHERE id IN (?, ?)', [org, P.cust, P.colleague]);
+  await db.run('UPDATE users SET org_id = ? WHERE id = ?', [other, P.outsider]);
+  const c = await signedIn('owner@contoso.test');
+  await c.post('/publish/apply', { name: 'Contoso internal', slug: 'contoso-internal', about: 'Our own agents' }, '/publish');
+  const p = await db.get("SELECT * FROM publishers WHERE slug = 'contoso-internal'");
+  const rv = await signedIn('rev@x.test');
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'private', org_id: '' }, `/review/publishers/${p.id}`);
+  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'pending', 'private needs its organisation');
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'certified-partner', org_id: String(org) }, `/review/publishers/${p.id}`);
+  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'pending', 'only a private publisher has an organisation');
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'private', org_id: String(org) }, `/review/publishers/${p.id}`);
+  assert.deepEqual({ ...(await db.get('SELECT status, tier, org_id FROM publishers WHERE id = ?', [p.id])) }, { status: 'approved', tier: 'private', org_id: org });
+  // members come from the organisation only
+  await c.post('/publishers/contoso-internal/members', { email: 'someone@fabrikam.test' }, '/publishers/contoso-internal/manage');
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM publisher_members WHERE publisher_id = ?', [p.id])).n, 1);
+  // a private item goes through the same checks, reviews and approval
+  await c.post('/publish/new/contoso-internal/template', { name: 'Contoso payroll check', slug: 'contoso-payroll', summary: 'Checks payroll.', category: 'finance', licence: 'free-change', support: 'it@contoso.test', source_url: 'https://git.contoso.test/payroll' }, '/publish/new/contoso-internal/template');
+  await c.upload('/items/contoso-payroll/versions', '/items/contoso-payroll/edit', { version: '1.0.0' }, JSON.stringify(bundle([flow('payroll')])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'contoso-payroll'");
+  await c.post(`/items/contoso-payroll/versions/${v.id}/submit`, {}, '/items/contoso-payroll/edit');
+  await reviewAndApprove(v.id);
+  assert.equal((await db.get("SELECT status FROM items WHERE slug = 'contoso-payroll'")).status, 'live');
+  // outsiders: not in lists, no page, no download, not in the catalogues
+  assert.doesNotMatch(await (await fetch(`${base}/items?q=payroll`)).text(), /Contoso payroll check/);
+  assert.doesNotMatch(await (await fetch(`${base}/`)).text(), /Contoso payroll check/);
+  assert.equal((await fetch(`${base}/items/contoso-payroll`)).status, 404);
+  assert.equal((await fetch(`${base}/publishers/contoso-internal`)).status, 404);
+  const out = await signedIn('someone@fabrikam.test');
+  assert.equal((await out.go('/items/contoso-payroll')).status, 404);
+  assert.equal((await out.go('/items/contoso-payroll/versions/1.0.0/download')).status, 404);
+  assert.equal((await out.go('/items/contoso-payroll/report')).status, 404);
+  assert.doesNotMatch(await (await out.go('/items?q=payroll')).text(), /Contoso payroll check/);
+  // the organisation's people: listed with a badge, page, download
+  const col = await signedIn('colleague@contoso.test');
+  const list = await (await col.go('/items?q=payroll')).text();
+  assert.match(list, /Contoso payroll check/);
+  const page = await (await col.go('/items/contoso-payroll')).text();
+  assert.match(page, /Your company only/);
+  assert.equal((await col.go('/items/contoso-payroll/versions/1.0.0/download')).status, 200);
+  assert.equal((await col.go('/items/contoso-payroll/report')).status, 200);
+  // never in the signed catalogue folder or the toolkit list
+  const ad = await signedIn('admin@x.test');
+  const zip = Buffer.from(await (await ad.go('/review/catalogue/folder.zip')).arrayBuffer());
+  assert.ok(!readZip(zip).some((e) => e.name.startsWith('contoso-payroll/')), 'not in the folder for the public catalogue');
 });

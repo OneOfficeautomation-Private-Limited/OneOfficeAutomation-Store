@@ -15,7 +15,7 @@ export const TIERS = {
   community: { label: 'Community developer', points: 30 },
   private: { label: 'Private publisher', points: 20 },
 };
-export const DEFAULT_OPEN_TIERS = 'first-party,certified-partner';
+export const DEFAULT_OPEN_TIERS = 'first-party,certified-partner,private';
 export const tierLabel = (t) => TIERS[t]?.label ?? 'Approved publisher';
 /** The tiers a reviewer may give now (setting store.open_tiers, comma-separated codes). */
 export const openTiers = (setting) => String(setting ?? DEFAULT_OPEN_TIERS).split(',').map((s) => s.trim()).filter((t) => TIERS[t]);
