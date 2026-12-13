@@ -54,11 +54,65 @@
       }
     },
     {
+      "code": "content_reviewer",
+      "name": "Content reviewer",
+      "shared": "",
+      "grants": {
+        "items.review": "all",
+        "reviews.content": "all",
+        "items.download": "all"
+      }
+    },
+    {
       "code": "publisher",
       "name": "Publisher",
       "shared": "",
       "grants": {
         "items.publish": "own"
+      }
+    },
+    {
+      "code": "security_reviewer",
+      "name": "Security reviewer",
+      "shared": "",
+      "grants": {
+        "items.review": "all",
+        "reviews.security": "all",
+        "items.download": "all"
+      }
+    },
+    {
+      "code": "store_auditor",
+      "name": "Store auditor",
+      "shared": "",
+      "grants": {
+        "audit.view": "all"
+      }
+    },
+    {
+      "code": "store_manager",
+      "name": "Store manager",
+      "shared": "",
+      "grants": {
+        "publishers.review": "all",
+        "publishers.tier": "all",
+        "items.approve": "all",
+        "items.review": "all",
+        "catalogue.manage": "all",
+        "admin.lists": "all",
+        "audit.view": "all",
+        "items.download": "all",
+        "publishers.apply": "all"
+      }
+    },
+    {
+      "code": "technical_reviewer",
+      "name": "Technical reviewer",
+      "shared": "",
+      "grants": {
+        "items.review": "all",
+        "reviews.technical": "all",
+        "items.download": "all"
       }
     }
   ],

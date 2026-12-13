@@ -71,6 +71,13 @@ export const reviewModule = {
   roles: [
     { code: 'admin', grants: { 'items.review': 'all', 'catalogue.manage': 'all', 'reviews.technical': 'all', 'reviews.content': 'all', 'reviews.security': 'all', 'items.approve': 'all' } },
     { code: 'store_reviewer', grants: { 'items.review': 'all', 'catalogue.manage': 'all', 'reviews.technical': 'all', 'reviews.content': 'all', 'reviews.security': 'all' } },
+    // the staff roles of the review workflow (store phase 1); a person may hold several, but the stage rules still apply
+    { code: 'store_manager', name: 'Store manager', audience: 'staff', description: 'Approves publishers and sets their tier, gives the final approval of reviewed versions, keeps the lists and the catalogue.', grants: {
+      'publishers.review': 'all', 'publishers.tier': 'all', 'items.approve': 'all', 'items.review': 'all', 'catalogue.manage': 'all', 'admin.lists': 'all', 'audit.view': 'all', 'items.download': 'all', 'publishers.apply': 'all' } },
+    { code: 'technical_reviewer', name: 'Technical reviewer', audience: 'staff', description: 'Does the technical review of versions: what it does, tried on a test installation.', grants: { 'items.review': 'all', 'reviews.technical': 'all', 'items.download': 'all' } },
+    { code: 'content_reviewer', name: 'Content reviewer', audience: 'staff', description: 'Does the content review of versions: the listing, pictures, categories and names.', grants: { 'items.review': 'all', 'reviews.content': 'all', 'items.download': 'all' } },
+    { code: 'security_reviewer', name: 'Security reviewer', audience: 'staff', description: 'Does the security review of Deep-lane versions; withdraws an item at once when it is unsafe.', grants: { 'items.review': 'all', 'reviews.security': 'all', 'items.download': 'all' } },
+    { code: 'store_auditor', name: 'Store auditor', audience: 'staff', description: 'Reads the audit log; changes nothing.', grants: { 'audit.view': 'all' } },
   ],
   lists: [
     {

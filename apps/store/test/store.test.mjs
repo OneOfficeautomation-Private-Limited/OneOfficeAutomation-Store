@@ -80,7 +80,9 @@ before(async () => {
   S = made.S;
   P.admin = await person('admin@x.test', 'staff', ['admin']);
   P.reviewer = await person('rev@x.test', 'staff', ['store_reviewer']);
-  P.manager = await person('manager@x.test', 'staff', ['admin']);
+  P.manager = await person('manager@x.test', 'staff', ['store_manager']);
+  P.tech = await person('tech@x.test', 'staff', ['technical_reviewer']);
+  P.auditor = await person('auditor@x.test', 'staff', ['store_auditor']);
   P.boss = await person('boss@x.test', 'staff', ['admin']);
   P.m = await person('m@acme.test', 'member', ['member']);
   P.other = await person('o@other.test', 'member', ['member']);
@@ -366,6 +368,22 @@ test('Deep lane: a security review, and two approvals by two people who did not 
   assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'approved');
   assert.equal((await db.get("SELECT status FROM items WHERE slug = 'mail-cleaner'")).status, 'live');
   assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'version.approve' AND detail LIKE '%deep%'"));
+});
+
+test('staff roles: a technical reviewer does only the technical review; an auditor reads the log and reviews nothing', async () => {
+  const m = await signedIn('m@acme.test');
+  await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '1.5.0' }, JSON.stringify(bundle([flow('reader15')])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'invoice-reader' AND v.version = '1.5.0'");
+  await m.post(`/items/invoice-reader/versions/${v.id}/submit`, {}, '/items/invoice-reader/edit');
+  const tech = await signedIn('tech@x.test');
+  assert.equal((await tech.post(`/review/versions/${v.id}/review`, { kind: 'content', verdict: 'pass', ...(await ticksFor('review_checklist_content')) }, `/review/versions/${v.id}`)).status, 403);
+  await tech.post(`/review/versions/${v.id}/review`, { kind: 'technical', verdict: 'pass', ...(await ticksFor('review_checklist')) }, `/review/versions/${v.id}`);
+  assert.ok(await db.get("SELECT id FROM version_reviews WHERE version_id = ? AND kind = 'technical' AND user_id = ?", [v.id, P.tech]));
+  assert.equal((await tech.post(`/review/versions/${v.id}/approve`, {}, `/review/versions/${v.id}`)).status, 403, 'reviewers do not approve');
+  const au = await signedIn('auditor@x.test');
+  assert.equal((await au.go(`/review/versions/${v.id}`)).status, 403);
+  assert.equal((await au.go('/admin/audit')).status, 200);
+  await (await signedIn('rev@x.test')).post(`/review/versions/${v.id}`, { decision: 'refuse', note: 'Test version.' }, `/review/versions/${v.id}`);
 });
 
 test('changes needed: a reviewer sends the version back with a note, and the publisher is told', async () => {
