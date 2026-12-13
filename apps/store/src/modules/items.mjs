@@ -553,7 +553,7 @@ ${line(kinds.length > 0 || !live.lane, 'Reviewed:', kinds.length ? kinds.map((k)
 ${line(true, 'Calls:', hosts.length ? hosts.join(', ') : 'no outside hosts')}
 ${item.kind === 'template' ? line(!risky.length, 'Risky steps:', risky.length ? `${risky.length} (${risky.slice(0, 3).join(', ')}${risky.length > 3 ? ', …' : ''})` : 'none') : line(true, 'Signed:', `by ${pub.slug}, checked by the store and again by the product`)}
 ${line(Boolean(item.source_url), 'Source code:', item.source_url ? 'given to the reviewers' : 'not given')}
-${line(true, 'Last scanned:', String(when(ctx, live.scanned_at ?? live.decided_at)))}
+${line(true, 'Last scanned:', when(ctx, live.scanned_at ?? live.decided_at))}
 </ul></section>`;
     }
 

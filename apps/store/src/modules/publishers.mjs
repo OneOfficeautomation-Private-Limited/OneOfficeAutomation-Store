@@ -88,7 +88,7 @@ export const publishersModule = {
   setupLinks: () => [{ group: 'Store', href: '/review/publishers', label: 'Publishers', perm: 'publishers.review' }],
   async seed(S) {
     if (!(await S.db.get("SELECT id FROM publishers WHERE slug = 'oneofficeautomation'"))) {
-      await S.db.insert('publishers', { slug: 'oneofficeautomation', name: 'ONEOFFICEAUTOMATION', website: 'https://oneofficeautomation.com', about: 'Templates and toolkits made by ONEOFFICEAUTOMATION.', status: 'approved', created_at: now(), decided_at: now() });
+      await S.db.insert('publishers', { slug: 'oneofficeautomation', name: 'ONEOFFICEAUTOMATION', website: 'https://oneofficeautomation.com', about: 'Templates and toolkits made by ONEOFFICEAUTOMATION.', status: 'approved', tier: 'first-party', created_at: now(), decided_at: now() });
     }
   },
   routes(r, S) {
