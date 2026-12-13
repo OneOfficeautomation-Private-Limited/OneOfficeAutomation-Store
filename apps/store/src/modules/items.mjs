@@ -14,6 +14,7 @@ import { parseMultipart, storeFiles, dropTemp, sendFile, showSize } from '@ooa-p
 import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox, heroFull, heroSlim, searchBox, tile, icon, shot, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
 import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
 import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
+import { visibleWhere, seesPublisher } from '../lib/visibility.mjs';
 import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
@@ -45,10 +46,13 @@ const errorsIn = (checks) => checkResults(checks).filter((c) => c.level === 'err
 async function access(ctx, item) {
   const manage = await canPublishFor(ctx, item.publisher_id);
   const review = has(ctx.user, 'items.review');
-  return { manage, review, see: item.status === 'live' || manage || review };
+  // an item of a private publisher is for its organisation's people only
+  const pub = await ctx.S.db.get('SELECT org_id FROM publishers WHERE id = ?', [item.publisher_id]);
+  const own = seesPublisher(ctx.user, pub);
+  return { manage, review, own, private: Boolean(pub?.org_id), see: (item.status === 'live' && own) || manage || review };
 }
 
-export const ITEM_SELECT = `SELECT i.*, p.name AS publisher_name, p.slug AS publisher_slug, p.status AS publisher_status, v.version AS live_version, v.min_product, li.label AS category_label,
+export const ITEM_SELECT = `SELECT i.*, p.name AS publisher_name, p.slug AS publisher_slug, p.status AS publisher_status, p.org_id AS publisher_org, v.version AS live_version, v.min_product, li.label AS category_label,
   (SELECT im.id FROM item_images im WHERE im.item_id = i.id ORDER BY im.sort, im.id LIMIT 1) AS image_id
   FROM items i JOIN publishers p ON p.id = i.publisher_id LEFT JOIN item_versions v ON v.id = i.live_version_id
   LEFT JOIN list_items li ON li.list = 'store_categories' AND li.code = i.category`;
@@ -192,13 +196,14 @@ export const itemsModule = {
     };
 
     // ---- home and browse ----
-    const areaCounts = async () => new Map((await db.all("SELECT category, COUNT(*) AS n FROM items WHERE status = 'live' GROUP BY category")).map((c) => [c.category, Number(c.n)]));
+    const areaCounts = async (user) => { const vis = visibleWhere(user); return new Map((await db.all(`SELECT i.category, COUNT(*) AS n FROM items i WHERE i.status = 'live' AND ${vis.sql} GROUP BY i.category`, vis.args)).map((c) => [c.category, Number(c.n)])); };
     r.get('/', async (req, res) => {
       const ctx = req.ctx;
       const { categories } = await lists();
-      const counts = await areaCounts();
-      const featured = await db.all(`${ITEM_SELECT} WHERE i.status = 'live' AND i.featured = 1 ORDER BY i.featured_at DESC, i.name LIMIT 6`);
-      const newest = await db.all(`${ITEM_SELECT} WHERE i.status = 'live' ORDER BY i.updated_at DESC LIMIT 6`);
+      const counts = await areaCounts(ctx.user);
+      const vis = visibleWhere(ctx.user);
+      const featured = await db.all(`${ITEM_SELECT} WHERE i.status = 'live' AND i.featured = 1 AND ${vis.sql} ORDER BY i.featured_at DESC, i.name LIMIT 6`, vis.args);
+      const newest = await db.all(`${ITEM_SELECT} WHERE i.status = 'live' AND ${vis.sql} ORDER BY i.updated_at DESC LIMIT 6`, vis.args);
       const total = [...counts.values()].reduce((a, b) => a + b, 0);
       render(ctx, {
         title: 'Store', wide: true,
@@ -226,11 +231,12 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const ctx = req.ctx;
       const query = new URLSearchParams(Object.entries(req.query ?? {}).map(([k, v]) => [k, String([].concat(v)[0] ?? '')]));
       const { categories } = await lists();
-      const counts = await areaCounts();
-      const used = new Set((await db.all("SELECT DISTINCT t.axis, t.code FROM item_tags t JOIN items i ON i.id = t.item_id WHERE i.status = 'live'")).map((t) => `${t.axis}:${t.code}`));
-      const pubs = await db.all("SELECT p.slug, p.name, COUNT(i.id) AS n FROM publishers p JOIN items i ON i.publisher_id = p.id AND i.status = 'live' WHERE p.status = 'approved' GROUP BY p.slug, p.name ORDER BY p.name");
+      const counts = await areaCounts(ctx.user);
+      const vis = visibleWhere(ctx.user);
+      const used = new Set((await db.all(`SELECT DISTINCT t.axis, t.code FROM item_tags t JOIN items i ON i.id = t.item_id WHERE i.status = 'live' AND ${vis.sql}`, vis.args)).map((t) => `${t.axis}:${t.code}`));
+      const pubs = await db.all(`SELECT p.slug, p.name, COUNT(i.id) AS n FROM publishers p JOIN items i ON i.publisher_id = p.id AND i.status = 'live' WHERE p.status = 'approved' AND ${vis.sql} GROUP BY p.slug, p.name ORDER BY p.name`, vis.args);
       // product versions the live items ask for; an address with another valid version (?product=0.1.0) keeps working
-      const mins = (await db.all("SELECT DISTINCT v.min_product FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.status = 'live' AND v.min_product IS NOT NULL")).map((x) => x.min_product).filter((v) => VERSION_RE.test(v));
+      const mins = (await db.all(`SELECT DISTINCT v.min_product FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.status = 'live' AND v.min_product IS NOT NULL AND ${vis.sql}`, vis.args)).map((x) => x.min_product).filter((v) => VERSION_RE.test(v));
       const askedProduct = str(req.query.product, 40);
       if (askedProduct && VERSION_RE.test(askedProduct) && !mins.includes(askedProduct)) mins.push(askedProduct);
       mins.sort(compareVersions);
@@ -248,8 +254,8 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const f = state.filters;
 
       const whereFor = ({ skip } = {}) => {
-        const where = ["i.status = 'live'"];
-        const args = [];
+        const where = ["i.status = 'live'", vis.sql];
+        const args = [...vis.args];
         if (state.q) { where.push('(LOWER(i.name) LIKE ? OR LOWER(i.summary) LIKE ? OR LOWER(i.tags) LIKE ? OR LOWER(i.toolkit_id) LIKE ?)'); const like = `%${state.q.toLowerCase().replace(/[%_\\]/g, '')}%`; args.push(like, like, like, like); }
         if (f.kind && skip !== 'kind') { where.push('i.kind = ?'); args.push(f.kind); }
         if (f.category && skip !== 'category') { where.push('i.category = ?'); args.push(f.category); }
@@ -296,7 +302,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
         badges: [`${total} item${total === 1 ? '' : 's'} in the store`, `${pubs.length} publisher${pubs.length === 1 ? '' : 's'}`],
         search: { placeholder: 'Search templates and toolkits' }, filters, sort, state, result, groups, groupsLabel: 'Areas and types',
         columns: [
-          { key: 'name', label: 'Name', width: 36, cls: 'wrap', html: (i) => `<div class="item-row">${i.image_id ? `<img src="/items/${esc(i.slug)}/images/${esc(i.image_id)}" alt="" width="56" height="40" loading="lazy">` : ''}<div><a href="/items/${esc(i.slug)}"><strong>${esc(i.name)}</strong></a>${Number(i.featured) ? ' <span class="badge navy">Featured</span>' : ''}<br><span class="muted">${esc(i.summary)}</span></div></div>` },
+          { key: 'name', label: 'Name', width: 36, cls: 'wrap', html: (i) => `<div class="item-row">${i.image_id ? `<img src="/items/${esc(i.slug)}/images/${esc(i.image_id)}" alt="" width="56" height="40" loading="lazy">` : ''}<div><a href="/items/${esc(i.slug)}"><strong>${esc(i.name)}</strong></a>${i.publisher_org ? ' <span class="badge navy">Your company only</span>' : ''}${Number(i.featured) ? ' <span class="badge navy">Featured</span>' : ''}<br><span class="muted">${esc(i.summary)}</span></div></div>` },
           { key: 'kind', label: 'Type', width: 10, html: (i) => esc(KINDS[i.kind] ?? i.kind) },
           { key: 'category_label', label: 'Area', width: 12, html: (i) => esc(i.category_label ?? i.category) },
           { key: 'publisher_name', label: 'Publisher', width: 16, cls: 'wrap', html: (i) => `<a href="/publishers/${esc(i.publisher_slug)}">${esc(i.publisher_name)}</a>` },
@@ -327,6 +333,8 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const tags = await tagsOf(item.id);
       const tagRows = (await axes()).map((a) => ({ ...a, chosen: a.items.filter((c) => tags[a.axis].has(c.code)) })).filter((a) => a.chosen.length);
       const download = live && item.status === 'live' ? `/items/${item.slug}/versions/${live.version}/download` : null;
+      const checked = live ? await verified_(live.id) : {};
+      const plain = checked.summary?.status === 'passed' && checked.summary.result.summary ? checked.summary.result : null;
       render(ctx, {
         title: item.name, wide: true,
         hero: heroSlim({
@@ -334,7 +342,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
           title: item.name, lead: item.summary,
           meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? verified(pub.tier) : ''}
 <span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>
-${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${item.status !== 'live' ? badge(item.status, 'warn') : ''}`,
+${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${can.private ? html`<span class="badge navy">Your company only</span>` : ''}${item.status !== 'live' ? badge(item.status, 'warn') : ''}`,
           actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
         }),
         body: html`${item.status === 'withdrawn' && item.withdrawn_reason ? html`<div class="notice warn">Withdrawn: ${item.withdrawn_reason}</div>` : ''}
@@ -343,6 +351,7 @@ ${images.length ? html`<div class="gallery">${images.map((im) => html`<figure><a
     : html`<div class="item-visual">${icon(areaIcon(item.category), { cls: 'big' })}<span>${KINDS[item.kind]} · ${area}</span></div>`}
 <nav class="tabs" aria-label="On this page"><a href="#overview">Overview</a><a href="#whats-new">What's new</a><a href="#details">Details</a></nav>
 <section id="overview" aria-labelledby="h-overview"><h2 id="h-overview">Overview</h2>${item.description ? html`<div class="prose">${textBlock(item.description)}</div>` : html`<p>${item.summary}</p>`}
+${plain ? html`<div class="card soft"><h3>In plain words</h3><p>${plain.summary}</p>${plain.does?.length ? html`<p class="small"><strong>What it does:</strong> ${plain.does.join('; ')}</p>` : ''}${plain.touches?.length ? html`<p class="small"><strong>What it touches:</strong> ${plain.touches.join('; ')}</p>` : ''}<p class="muted small">Written by a model from the file and the listing, and read by a store reviewer.</p></div>` : ''}
 <div class="card soft"><h3>How to use it</h3>${howTo(item, pub)}<p class="muted small">Items come from their publishers. Check what an item does and test it before you use it in production.</p></div></section>
 <section id="whats-new" class="section" aria-labelledby="h-new"><h2 id="h-new">What's new</h2>${table(versions, [
   { label: 'Version', cell: (v) => html`${v.version}${v.id === item.live_version_id ? html` ${badge('Current', 'ok')}` : ''}${v.status !== 'approved' ? html` ${badge(v.status, 'warn')}` : ''}` },
@@ -373,7 +382,7 @@ ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener
 <p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">No version to download.</p>`}
 <dl class="kv"><dt>Publisher</dt><dd><a href="/publishers/${pub.slug}">${pub.name}</a></dd><dt>Version</dt><dd>${live?.version ?? '—'}</dd><dt>Support</dt><dd>${support}</dd></dl>
 ${ctx.user && item.status === 'live' ? html`<p class="small"><a href="/items/${item.slug}/report">Report this item</a></p>` : ''}</section>
-${await trustCard(ctx, item, pub, live)}
+${await trustCard(ctx, item, pub, live, checked)}
 <section class="card"><h2>${pub.name}</h2>${pub.status === 'approved' ? html`<p>${verified(pub.tier)}</p>` : ''}${pub.about ? html`<p class="muted small">${pub.about.slice(0, 220)}${pub.about.length > 220 ? '…' : ''}</p>` : ''}<p><a href="/publishers/${pub.slug}">All items of this publisher ${glyph('arrow')}</a></p></section>
 ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Featured</h2><p class="muted small">${Number(item.featured) ? 'Shown in the Featured row of the store home.' : 'Not in the Featured row.'}</p>${form(ctx, `/review/items/${item.id}/feature`, button(Number(item.featured) ? 'Take out of Featured' : 'Feature on the home page', { kind: 'secondary', name: 'on', value: Number(item.featured) ? '0' : '1' }))}</section>` : ''}
 </aside></div>`,
@@ -397,7 +406,7 @@ ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Fea
       const can = await access(ctx, item);
       const v = await db.get('SELECT * FROM item_versions WHERE item_id = ? AND version = ?', [item.id, str(req.params.version, 40)]);
       // others download approved versions of live items; the publisher and reviewers may fetch any version to check it
-      if (!v || (!(item.status === 'live' && v.status === 'approved') && !can.manage && !can.review)) return notFound(ctx);
+      if (!v || !can.see || (!(item.status === 'live' && v.status === 'approved') && !can.manage && !can.review)) return notFound(ctx);
       const f = await db.get('SELECT * FROM files WHERE id = ?', [v.file_id]);
       if (item.status === 'live' && v.status === 'approved') {
         await db.insert('downloads', { item_id: item.id, version_id: v.id, user_id: ctx.user.id, at: now(), ip: ctx.ip ?? null });
@@ -535,7 +544,12 @@ ${field('Source code', input('source_url', it.source_url, { max: 300, placeholde
     }
 
     /** The trust card: what the store knows about the current version, like a label on a food packet. */
-    async function trustCard(ctx, item, pub, live) {
+    /** The finished verifications of a version by kind (kept by the verify module; none without it). */
+    async function verified_(vId) {
+      const rows = await db.all("SELECT kind, status, result FROM version_verifications WHERE version_id = ? AND status IN ('passed', 'failed')", [vId]).catch(() => []);
+      return Object.fromEntries(rows.map((r) => [r.kind, { status: r.status, result: r.result ? JSON.parse(r.result) : {} }]));
+    }
+    async function trustCard(ctx, item, pub, live, checked = {}) {
       if (!live) return '';
       const man = JSON.parse(live.manifest || '{}');
       const checks = checkResults(live.checks);
@@ -553,6 +567,8 @@ ${line(kinds.length > 0 || !live.lane, 'Reviewed:', kinds.length ? kinds.map((k)
 ${line(true, 'Calls:', hosts.length ? hosts.join(', ') : 'no outside hosts')}
 ${item.kind === 'template' ? line(!risky.length, 'Risky steps:', risky.length ? `${risky.length} (${risky.slice(0, 3).join(', ')}${risky.length > 3 ? ', …' : ''})` : 'none') : line(true, 'Signed:', `by ${pub.slug}, checked by the store and again by the product`)}
 ${line(Boolean(item.source_url), 'Source code:', item.source_url ? 'given to the reviewers' : 'not given')}
+${checked.build ? line(checked.build.status === 'passed', 'Built from source:', checked.build.status === 'passed' ? 'the store built it again and it matches' : 'did not match') : ''}
+${checked.tests ? line(checked.tests.status === 'passed', 'Tested on:', (checked.tests.result.results ?? []).map((t) => `${t.product}${t.status === 'passed' ? '' : ' (failed)'}`).join(', ') || checked.tests.status) : ''}
 ${line(true, 'Last scanned:', when(ctx, live.scanned_at ?? live.decided_at))}
 </ul></section>`;
     }

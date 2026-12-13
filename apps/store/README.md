@@ -37,6 +37,10 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
 1. **Publisher.** A reviewer approves a publisher with a **tier**: ONEOFFICEAUTOMATION (first party), Certified partner,
    Technology vendor, Customer, Community developer, Private publisher. Only the tiers in the setting `store.open_tiers`
    can be given (first party and certified partners at launch); `publishers.tier` changes it later.
+   A **private publisher** belongs to one customer organisation, chosen when it is approved: its items are seen,
+   reported and downloaded only by that organisation's people (and the store's staff), never appear in the public
+   catalogue, and carry a "Your company only" badge. Private is open by default; a tier change cannot make a
+   publisher private or public.
 2. **Listing.** Name, area and the **category axes** (core, apps, industry, region and law: lists under Setup > Lists),
    and **what it needs**: the hosts it calls, the data it uses, and where its source code is.
 3. **Automatic checks** (below). They also list the web addresses in the file; one the listing does not declare stops
@@ -52,8 +56,10 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
    `review_checklist_security`); "Changes needed" sends the version back with a note.
 6. **Final approval** (`items.approve`). Rules in `src/lib/stages.mjs`: nobody reviews or approves an item of a publisher
    they belong to; whoever approves did not review it (`store.two_person_rule`, on); Deep needs two different approvers.
+   With the verification services set up (below), final approval also waits for the build and the test run, and a
+   failed one holds it up (`store.verify_required`, on).
 7. **Live,** with a **trust card** on the item page: tier, checks, reviews and lane, hosts, risky steps or signature,
-   source, last check.
+   source, last check, and once verified "Built from source" and "Tested on"; the summary shows as "In plain words".
 8. **Daily check** (`store.rescan`, on): the file of every live item's current version is read and checked again; one
    that now fails (a changed file, a replaced publisher key, a new rule) takes its item out at once, tells the publisher
    and the security reviewers, and is logged.
@@ -69,6 +75,38 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
   key. The product checks the signature again when the jar is installed.
 
 A version with an error stays a draft and cannot be sent for review. Warnings go to the reviewer.
+
+## Verification services
+
+Three checks the store hands to outside services while a version is in review (`src/lib/verify.mjs`,
+`src/modules/verify.mjs`). Each is off until its service is named in the server's settings file, so an installation
+without them works as before; the services never run on the web server.
+
+| Check | Service | For | What comes back |
+|-------|---------|-----|-----------------|
+| Built from source | runner (`STORE_RUNNER_URL`, `STORE_RUNNER_TOKEN`) | toolkits whose listing gives the source code | passed when the jar built from the source matches the upload |
+| Test matrix | runner | templates and toolkits | per product version: imported and run in a sandbox, passed or failed |
+| Plain-language summary | summary (`STORE_SUMMARY_URL`, `STORE_SUMMARY_TOKEN`) | templates and toolkits | a short account of what it does and what it touches, for the reviewer and then the item page |
+
+The job `verify` (every minute) queues the checks each version in review needs, sends them, and reads the answers.
+Reviewers see them on the review page (card "Verification") and can run one again. Settings (Setup > Settings, Store):
+`store.verify_build`, `store.verify_tests`, `store.verify_summary` (each on; nothing runs without its service),
+`store.test_products` (product versions to test on, besides the version's own minimum) and `store.verify_required`.
+
+The protocol, the same for both services (a bearer token in `Authorization`):
+
+```
+POST {url}/jobs        { kind: build | tests | summary, item: { slug, name, kind, summary, description, source_url,
+                         declared_hosts, declared_data }, version: { version, sha256, min_product, notes, manifest },
+                         products: [ "0.3.0", ... ], file: { name, base64 } }        ->  { id }
+GET  {url}/jobs/{id}   ->  { status: running | passed | failed | error, detail, log_url,
+                             results: [ { product, status, note } ],                  (tests)
+                             summary, does: [ ... ], touches: [ ... ] }               (summary)
+```
+
+A service that does not answer is tried again each minute; after five tries the check shows "Could not run". The file
+goes to the services, private items' files included, so they run on machines the company controls or under a contract
+that covers that data.
 
 ## The template catalogue for the product
 
@@ -100,8 +138,9 @@ npm test --workspace apps/store
 Settings come from the environment (`src/config.mjs`): `STORE_BASE_URL`, `STORE_PORT` (3102), `STORE_DATA_DIR`,
 `STORE_SETUP_TOKEN` (24+ characters: creates the first administrator at `/setup`), `DB_DIALECT=mysql` with `DB_HOST`,
 `DB_PORT`, `DB_NAME` (`ooa_store`), `DB_USER`, `DB_PASSWORD`, `SMTP_URL`, `MAIL_FROM`, `GOOGLE_CLIENT_ID` /
-`GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`, and `VENDOR_PUBLIC_KEY` (built in; only if the vendor
-key is ever replaced). Server setup: `docs/SETUP.md`.
+`GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET`, `STORE_RUNNER_URL` / `STORE_RUNNER_TOKEN` and
+`STORE_SUMMARY_URL` / `STORE_SUMMARY_TOKEN` (verification services, above), and `VENDOR_PUBLIC_KEY` (built in; only if
+the vendor key is ever replaced). Server setup: `docs/SETUP.md`.
 
 Single sign-on with oneofficeautomation.com (`SSO=on` and the `SSO_*` values, see `packages/portal-core/docs/SSO.md`):
 
@@ -114,7 +153,6 @@ Single sign-on with oneofficeautomation.com (`SSO=on` and the `SSO_*` values, se
 
 ## Later
 
-- "Get from Store" inside the product (a separate list of changes in the Platform).
-- Phase 2: building from source, a test matrix across product versions, an AI summary of what an item does, customer
-  and community publishers, ratings, private catalogues.
+- Phase 2: the build runner and the summary service themselves (where they run is the owner's decision), customer and
+  community publishers, ratings.
 - Phase 3: paid items (pricing, Razorpay Route, ledger, GST invoices, payouts, promotions), as decided on 13 Dec 2026.

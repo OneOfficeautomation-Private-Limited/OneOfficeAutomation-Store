@@ -13,6 +13,7 @@ import { cardGrid, verified } from '../lib/cards.mjs';
 import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
 import { publicKeyOf, keyFingerprint } from '../lib/checks.mjs';
 import { TIERS, openTiers, tierLabel, DEFAULT_OPEN_TIERS } from '../lib/trust.mjs';
+import { seesPublisher } from '../lib/visibility.mjs';
 
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,59}$/;
 export const slugify = (s) => String(s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
@@ -64,6 +65,10 @@ export const publishersModule = {
       "UPDATE publishers SET tier = 'certified-partner' WHERE status = 'approved'",
       "UPDATE publishers SET tier = 'first-party' WHERE status = 'approved' AND slug IN ('oneofficeautomation', 'ooa')",
     ],
+  }, {
+    // private catalogues (store phase 2): a private publisher belongs to one organisation, and only its people see its items
+    id: '003',
+    sql: (d) => [d === 'mysql' ? 'ALTER TABLE publishers ADD COLUMN org_id BIGINT NULL' : 'ALTER TABLE publishers ADD COLUMN org_id INTEGER', 'CREATE INDEX ix_publishers_org_id ON publishers (org_id)'],
   }],
   permissions: [
     { key: 'publishers.apply', label: 'Apply to publish', group: 'Store' },
@@ -99,11 +104,12 @@ export const publishersModule = {
       const ctx = req.ctx;
       const p = await db.get('SELECT * FROM publishers WHERE slug = ?', [str(req.params.slug, 60)]);
       if (!p || (p.status !== 'approved' && !(await canPublishFor(ctx, p.id)) && !has(ctx.user, 'publishers.review'))) return notFound(ctx);
+      if (!seesPublisher(ctx.user, p) && !(await canPublishFor(ctx, p.id)) && !has(ctx.user, 'publishers.review')) return notFound(ctx);
       // the same columns as the store's item lists (items.mjs ITEM_SELECT), read here to keep the modules apart
-      const items = await db.all(`SELECT i.*, ? AS publisher_name, ? AS publisher_slug, v.version AS live_version, v.min_product, li.label AS category_label,
+      const items = await db.all(`SELECT i.*, ? AS publisher_name, ? AS publisher_slug, ? AS publisher_org, v.version AS live_version, v.min_product, li.label AS category_label,
         (SELECT im.id FROM item_images im WHERE im.item_id = i.id ORDER BY im.sort, im.id LIMIT 1) AS image_id
         FROM items i LEFT JOIN item_versions v ON v.id = i.live_version_id LEFT JOIN list_items li ON li.list = 'store_categories' AND li.code = i.category
-        WHERE i.publisher_id = ? AND i.status = 'live' ORDER BY i.featured DESC, i.name`, [p.name, p.slug, p.id]);
+        WHERE i.publisher_id = ? AND i.status = 'live' ORDER BY i.featured DESC, i.name`, [p.name, p.slug, p.org_id ?? null, p.id]);
       const mine = await canPublishFor(ctx, p.id);
       render(ctx, {
         title: p.name, wide: true,
@@ -204,6 +210,7 @@ ${field('Toolkit signing key', textarea('public_key', p.public_key, { rows: 2, m
       const email = str(req.body.email, 254).toLowerCase();
       const u = validEmail(email) ? await db.get("SELECT * FROM users WHERE email = ? AND status = 'active'", [email]) : null;
       if (!u) return ctx.redirect(`/publishers/${p.slug}/manage`, 'No active account has that e-mail address. Ask the person to make one first.', 'error');
+      if (p.org_id && Number(u.org_id) !== Number(p.org_id)) return ctx.redirect(`/publishers/${p.slug}/manage`, 'A private publisher takes only people of its own organisation.', 'error');
       if (!(await db.get('SELECT id FROM publisher_members WHERE publisher_id = ? AND user_id = ?', [p.id, u.id]))) {
         await db.insert('publisher_members', { publisher_id: p.id, user_id: u.id, owner: 0, created_at: now() });
         if (p.status === 'approved') await grantRoles(db, u.id, ['publisher']);
@@ -256,6 +263,10 @@ ${field('Toolkit signing key', textarea('public_key', p.public_key, { rows: 2, m
       if (!p) return notFound(ctx);
       const by = p.created_by ? await db.get('SELECT * FROM users WHERE id = ?', [p.created_by]) : null;
       const open = openTiers(await S.settings.get('store.open_tiers'));
+      const orgs = await db.all("SELECT id, name FROM organisations WHERE status = 'active' ORDER BY name");
+      const org = p.org_id ? await db.get('SELECT name FROM organisations WHERE id = ?', [p.org_id]) : null;
+      // a private publisher's organisation: chosen once, on approval (the applicant's own organisation first)
+      const orgChoice = select('org_id', orgs.map((o) => ({ value: String(o.id), label: o.name })), String(p.org_id ?? by?.org_id ?? ''), { empty: '— not private —' });
       const tierChoice = (cur) => select('tier', open.map((t) => ({ value: t, label: tierLabel(t) })), open.includes(cur) ? cur : open.at(-1));
       render(ctx, {
         title: p.name,
@@ -263,7 +274,9 @@ ${field('Toolkit signing key', textarea('public_key', p.public_key, { rows: 2, m
 <dt>Asked by</dt><dd>${by ? html`${by.name} · ${by.email}` : '—'}</dd><dt>Website</dt><dd>${p.website ? html`<a href="${p.website}" rel="noopener nofollow">${p.website}</a>` : '—'}</dd>
 <dt>About</dt><dd>${p.about ? textBlock(p.about) : '—'}</dd><dt>Tier</dt><dd>${p.status === 'approved' ? tierLabel(p.tier) : '—'}</dd>${p.decision_note ? html`<dt>Note</dt><dd>${p.decision_note}</dd>` : ''}</dl>
 ${p.status === 'approved' && has(ctx.user, 'publishers.tier') ? form(ctx, `/review/publishers/${p.id}/tier`, html`<div class="row">${field('Tier', tierChoice(p.tier), 'Only the tiers open now (Setup > Settings, Store).')} ${button('Change tier', { kind: 'secondary' })}</div>`) : ''}
-${form(ctx, `/review/publishers/${p.id}`, html`${p.status !== 'approved' ? field('Tier when approved', tierChoice(p.tier), 'Who is behind this publisher. It goes into the risk score of every version.') : ''}
+${org ? html`<p class="notice"><span>Private publisher of <strong>${org.name}</strong>: its items are for that organisation's people only.</span></p>` : ''}
+${form(ctx, `/review/publishers/${p.id}`, html`${p.status !== 'approved' ? html`${field('Tier when approved', tierChoice(p.tier), 'Who is behind this publisher. It goes into the risk score of every version.')}
+${field('Organisation (Private publisher only)', orgChoice, 'Its items are seen and downloaded only by people of this organisation, and never appear in the public store or catalogues.')}` : ''}
 ${field('Note (sent to the applicant when refused)', input('note', '', { max: 1000 }))}
 <p class="row">${p.status !== 'approved' ? button('Approve', { name: 'decision', value: 'approve' }) : ''} ${p.status !== 'refused' ? button(p.status === 'approved' ? 'Suspend' : 'Refuse', { kind: 'danger', name: 'decision', value: 'refuse' }) : ''}</p>`)}`,
       });
@@ -277,7 +290,10 @@ ${field('Note (sent to the applicant when refused)', input('note', '', { max: 10
       const open = openTiers(await S.settings.get('store.open_tiers'));
       const tier = open.includes(req.body.tier) ? req.body.tier : null;
       if (approve && !tier) return ctx.redirect(`/review/publishers/${p.id}`, 'Choose one of the tiers open now.', 'error');
-      await db.update('publishers', p.id, { status: approve ? 'approved' : 'refused', decided_by: ctx.user.id, decided_at: now(), decision_note: note || null, ...(approve ? { tier } : {}) });
+      const orgId = int(req.body.org_id);
+      const org = orgId ? await db.get("SELECT id FROM organisations WHERE id = ? AND status = 'active'", [orgId]) : null;
+      if (approve && (tier === 'private') !== Boolean(org)) return ctx.redirect(`/review/publishers/${p.id}`, 'A Private publisher needs its organisation, and only a Private publisher has one.', 'error');
+      await db.update('publishers', p.id, { status: approve ? 'approved' : 'refused', decided_by: ctx.user.id, decided_at: now(), decision_note: note || null, ...(approve ? { tier, org_id: org?.id ?? null } : {}) });
       const members = await db.all('SELECT u.* FROM publisher_members m JOIN users u ON u.id = m.user_id WHERE m.publisher_id = ?', [p.id]);
       for (const m of members) {
         if (approve) await grantRoles(db, m.id, ['publisher']);
@@ -294,6 +310,7 @@ ${field('Note (sent to the applicant when refused)', input('note', '', { max: 10
       if (!p) return notFound(ctx);
       const tier = openTiers(await S.settings.get('store.open_tiers')).includes(req.body.tier) ? req.body.tier : null;
       if (!tier) return ctx.redirect(`/review/publishers/${p.id}`, 'Choose one of the tiers open now.', 'error');
+      if ((tier === 'private') !== Boolean(p.org_id)) return ctx.redirect(`/review/publishers/${p.id}`, 'A publisher becomes private, or stops being private, only through a new application: its items would change audience.', 'error');
       await db.update('publishers', p.id, { tier });
       await ctx.audit('publisher.tier', 'publisher', p.id, { from: p.tier, to: tier });
       await ctx.redirect(`/review/publishers/${p.id}`, `${p.name} is now: ${tierLabel(tier)}.`);

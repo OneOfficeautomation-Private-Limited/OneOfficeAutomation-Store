@@ -10,6 +10,8 @@ import { hashPassword } from '@ooa-portals/portal-core/auth.mjs';
 import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
 import { modules } from '../src/modules/index.mjs';
 import { rescan } from '../src/modules/review.mjs';
+import { runVerify } from '../src/modules/verify.mjs';
+import { kindsFor, productsFor, verifyBlock, readAnswer, servicesFromEnv } from '../src/lib/verify.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
 import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions } from '../src/lib/checks.mjs';
 import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
@@ -240,7 +242,7 @@ test('publisher tier: only a person with publishers.tier changes it, only to an 
   assert.equal((await db.get('SELECT tier FROM publishers WHERE id = ?', [P.pub])).tier, 'customer');
   assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'publisher.tier' AND object_id = ?", [String(P.pub)]));
   await ad.post(`/review/publishers/${P.pub}/tier`, { tier: 'certified-partner' }, `/review/publishers/${P.pub}`);
-  await S.settings.set('store.open_tiers', 'first-party,certified-partner');
+  await S.settings.set('store.open_tiers', 'first-party,certified-partner,private');
 });
 
 test('template: listing, upload with checks, review with checklist, then live and downloadable', async () => {
@@ -749,4 +751,163 @@ test('nightly check: live versions are read again; one that now fails takes its 
   assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'rev@x.test' AND subject = 'Suspended: Excel toolkit'"), 'security reviewers are told');
   assert.ok(await db.get("SELECT id FROM mail_outbox WHERE to_addr = 'm@acme.test' AND subject = 'Withdrawn: Excel toolkit'"), 'the publisher is told');
   await db.run('UPDATE publishers SET public_key = ? WHERE id = ?', [before, P.pub]);
+});
+
+test('private catalogue: a private publisher of an organisation; only its people see, report and download its items', async () => {
+  const org = await db.insert('organisations', { name: 'Contoso Test Ltd', kind: 'customer', status: 'active', created_at: now(), direct_tickets: 0 });
+  const other = await db.insert('organisations', { name: 'Fabrikam Test Ltd', kind: 'customer', status: 'active', created_at: now(), direct_tickets: 0 });
+  P.cust = await person('owner@contoso.test', 'member', ['member']);
+  P.colleague = await person('colleague@contoso.test', 'member', ['member']);
+  P.outsider = await person('someone@fabrikam.test', 'member', ['member']);
+  await db.run('UPDATE users SET org_id = ? WHERE id IN (?, ?)', [org, P.cust, P.colleague]);
+  await db.run('UPDATE users SET org_id = ? WHERE id = ?', [other, P.outsider]);
+  const c = await signedIn('owner@contoso.test');
+  await c.post('/publish/apply', { name: 'Contoso internal', slug: 'contoso-internal', about: 'Our own agents' }, '/publish');
+  const p = await db.get("SELECT * FROM publishers WHERE slug = 'contoso-internal'");
+  const rv = await signedIn('rev@x.test');
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'private', org_id: '' }, `/review/publishers/${p.id}`);
+  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'pending', 'private needs its organisation');
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'certified-partner', org_id: String(org) }, `/review/publishers/${p.id}`);
+  assert.equal((await db.get('SELECT status FROM publishers WHERE id = ?', [p.id])).status, 'pending', 'only a private publisher has an organisation');
+  await rv.post(`/review/publishers/${p.id}`, { decision: 'approve', note: '', tier: 'private', org_id: String(org) }, `/review/publishers/${p.id}`);
+  assert.deepEqual({ ...(await db.get('SELECT status, tier, org_id FROM publishers WHERE id = ?', [p.id])) }, { status: 'approved', tier: 'private', org_id: org });
+  // members come from the organisation only
+  await c.post('/publishers/contoso-internal/members', { email: 'someone@fabrikam.test' }, '/publishers/contoso-internal/manage');
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM publisher_members WHERE publisher_id = ?', [p.id])).n, 1);
+  // a private item goes through the same checks, reviews and approval
+  await c.post('/publish/new/contoso-internal/template', { name: 'Contoso payroll check', slug: 'contoso-payroll', summary: 'Checks payroll.', category: 'finance', licence: 'free-change', support: 'it@contoso.test', source_url: 'https://git.contoso.test/payroll' }, '/publish/new/contoso-internal/template');
+  await c.upload('/items/contoso-payroll/versions', '/items/contoso-payroll/edit', { version: '1.0.0' }, JSON.stringify(bundle([flow('payroll')])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'contoso-payroll'");
+  await c.post(`/items/contoso-payroll/versions/${v.id}/submit`, {}, '/items/contoso-payroll/edit');
+  await reviewAndApprove(v.id);
+  assert.equal((await db.get("SELECT status FROM items WHERE slug = 'contoso-payroll'")).status, 'live');
+  // outsiders: not in lists, no page, no download, not in the catalogues
+  assert.doesNotMatch(await (await fetch(`${base}/items?q=payroll`)).text(), /Contoso payroll check/);
+  assert.doesNotMatch(await (await fetch(`${base}/`)).text(), /Contoso payroll check/);
+  assert.equal((await fetch(`${base}/items/contoso-payroll`)).status, 404);
+  assert.equal((await fetch(`${base}/publishers/contoso-internal`)).status, 404);
+  const out = await signedIn('someone@fabrikam.test');
+  assert.equal((await out.go('/items/contoso-payroll')).status, 404);
+  assert.equal((await out.go('/items/contoso-payroll/versions/1.0.0/download')).status, 404);
+  assert.equal((await out.go('/items/contoso-payroll/report')).status, 404);
+  assert.doesNotMatch(await (await out.go('/items?q=payroll')).text(), /Contoso payroll check/);
+  // the organisation's people: listed with a badge, page, download
+  const col = await signedIn('colleague@contoso.test');
+  const list = await (await col.go('/items?q=payroll')).text();
+  assert.match(list, /Contoso payroll check/);
+  const page = await (await col.go('/items/contoso-payroll')).text();
+  assert.match(page, /Your company only/);
+  assert.equal((await col.go('/items/contoso-payroll/versions/1.0.0/download')).status, 200);
+  assert.equal((await col.go('/items/contoso-payroll/report')).status, 200);
+  // never in the signed catalogue folder or the toolkit list
+  const ad = await signedIn('admin@x.test');
+  const zip = Buffer.from(await (await ad.go('/review/catalogue/folder.zip')).arrayBuffer());
+  assert.ok(!readZip(zip).some((e) => e.name.startsWith('contoso-payroll/')), 'not in the folder for the public catalogue');
+});
+
+test('verification rules: which kinds run, the product list, what holds up approval, what is kept of an answer', () => {
+  assert.deepEqual(servicesFromEnv({}), { runner: null, summary: null });
+  assert.deepEqual(servicesFromEnv({ STORE_RUNNER_URL: 'https://runner.test/', STORE_RUNNER_TOKEN: 't' }).runner, { url: 'https://runner.test', token: 't' });
+  assert.equal(servicesFromEnv({ STORE_SUMMARY_URL: 'file:///etc' }).summary, null);
+  const both = { runner: { url: 'https://r' }, summary: { url: 'https://s' } };
+  assert.deepEqual(kindsFor({}, {}, { kind: 'toolkit', source_url: 'https://git' }), [], 'off until a service is set');
+  assert.deepEqual(kindsFor(both, {}, { kind: 'toolkit', source_url: 'https://git' }), ['build', 'tests', 'summary']);
+  assert.deepEqual(kindsFor(both, {}, { kind: 'toolkit', source_url: null }), ['tests', 'summary'], 'no source, no build');
+  assert.deepEqual(kindsFor(both, { tests: false }, { kind: 'template' }), ['summary']);
+  assert.deepEqual(kindsFor({ summary: both.summary }, {}, { kind: 'template' }), ['summary']);
+  assert.deepEqual(productsFor('0.3.0, 0.4.1 junk 0.2.0', '0.2.0'), ['0.2.0', '0.3.0', '0.4.1']);
+  assert.deepEqual(productsFor('', null), []);
+  assert.equal(verifyBlock([]), null);
+  assert.match(verifyBlock([{ kind: 'tests', status: 'running' }]), /Waiting for: test matrix/);
+  assert.match(verifyBlock([{ kind: 'build', status: 'failed' }]), /Built from source: failed/);
+  assert.match(verifyBlock([{ kind: 'tests', status: 'error' }]), /run it again/);
+  assert.equal(verifyBlock([{ kind: 'summary', status: 'running' }]), null, 'the summary never holds it up');
+  assert.equal(verifyBlock([{ kind: 'build', status: 'failed' }], { required: false }), null);
+  assert.equal(readAnswer('build', {}).status, 'error');
+  assert.equal(readAnswer('build', { status: 'passed', log_url: 'javascript:alert(1)' }).log_url, null);
+  const t = readAnswer('tests', { status: 'failed', results: [{ product: '0.2.0', status: 'weird' }] });
+  assert.deepEqual(t.results, [{ product: '0.2.0', status: 'failed', note: null }]);
+  assert.deepEqual(readAnswer('summary', { status: 'passed', summary: 'x', does: ['a', 1], touches: 'no' }).does, ['a']);
+});
+
+test('verification services: off until set; then each version in review is sent, answers come back, a failed test run holds up approval', async () => {
+  const before = S.config.verify;
+  const calls = [];
+  const jobs = new Map();
+  let tests = 'failed';
+  const fake = async (url, opts) => {
+    const u = new URL(url);
+    calls.push({ host: u.host, method: opts.method, auth: opts.headers.Authorization, body: opts.body ? JSON.parse(opts.body) : null });
+    if (opts.method === 'POST') { const id = `job-${calls.length}`; jobs.set(id, JSON.parse(opts.body)); return Response.json({ id }); }
+    const job = jobs.get(decodeURIComponent(u.pathname.split('/').pop()));
+    if (job.kind === 'tests') return Response.json({ status: tests, detail: tests === 'failed' ? 'Step 2 stopped on 0.3.0.' : 'All steps ran.', results: job.products.map((product) => ({ product, status: tests })) });
+    return Response.json({ status: 'passed', summary: 'Files leave requests from a mailbox into a workbook.', does: ['reads one mailbox'], touches: ['mail', 'Excel files'] });
+  };
+  try {
+    S.config.verify = {};
+    assert.deepEqual(await runVerify(S, fake), { queued: 0, started: 0, finished: 0 });
+    const c = await signedIn('owner@contoso.test');
+    await c.post('/publish/new/contoso-internal/template', { name: 'Contoso leave filer', slug: 'contoso-leave', summary: 'Files leave.', category: 'hr', licence: 'free-change', support: 'it@contoso.test', source_url: 'https://git.contoso.test/leave' }, '/publish/new/contoso-internal/template');
+    await c.upload('/items/contoso-leave/versions', '/items/contoso-leave/edit', { version: '1.0.0' }, JSON.stringify(bundle([flow('leave')])), 'b.json');
+    const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'contoso-leave'");
+    await c.post(`/items/contoso-leave/versions/${v.id}/submit`, {}, '/items/contoso-leave/edit');
+    assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+
+    S.config.verify = { runner: { url: 'https://runner.test', token: 'runner-token' }, summary: { url: 'https://summary.test', token: 'summary-token' } };
+    await S.settings.set('store.test_products', '0.3.0');
+    await runVerify(S, fake);
+    const rows = async () => Object.fromEntries((await db.all('SELECT kind, status FROM version_verifications WHERE version_id = ?', [v.id])).map((r) => [r.kind, r.status]));
+    assert.deepEqual(await rows(), { tests: 'running', summary: 'running' }, 'a template: no build');
+    const sent = calls.filter((x) => x.method === 'POST' && x.body.item.slug === 'contoso-leave');
+    const testsJob = sent.find((x) => x.body.kind === 'tests');
+    assert.equal(testsJob.host, 'runner.test');
+    assert.equal(testsJob.auth, 'Bearer runner-token');
+    assert.deepEqual(testsJob.body.products, ['0.3.0']);
+    assert.equal(createHash('sha256').update(Buffer.from(testsJob.body.file.base64, 'base64')).digest('hex'), v.sha256, 'the uploaded file itself');
+    assert.equal(sent.find((x) => x.body.kind === 'summary').auth, 'Bearer summary-token');
+
+    // still running: the reviews go on, final approval waits
+    await reviewAndApprove(v.id);
+    assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+    const rv = await signedIn('rev@x.test');
+    const ad = await signedIn('admin@x.test');
+    assert.match(await (await ad.go(`/review/versions/${v.id}`)).text(), /Waiting for: test matrix/);
+    // the test run fails: still held, the page says why and shows each product
+    await runVerify(S, fake);
+    assert.deepEqual(await rows(), { tests: 'failed', summary: 'passed' });
+    const page = await (await ad.go(`/review/versions/${v.id}`)).text();
+    assert.match(page, /Test matrix/);
+    assert.match(page, /Step 2 stopped on 0\.3\.0\./);
+    assert.match(page, /Files leave requests from a mailbox into a workbook\./);
+    assert.match(page, /Test matrix: failed/);
+    await reviewAndApprove(v.id);
+    assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+    // run again after the fix: passes, approval goes through
+    assert.equal((await (await signedIn('o@other.test')).post(`/review/versions/${v.id}/verify/tests`, {}, '/')).status, 403, 'reviewers only');
+    await rv.post(`/review/versions/${v.id}/verify/tests`, {}, `/review/versions/${v.id}`);
+    assert.equal((await rows()).tests, 'queued');
+    tests = 'passed';
+    await runVerify(S, fake);
+    await runVerify(S, fake);
+    assert.equal((await rows()).tests, 'passed');
+    await reviewAndApprove(v.id);
+    assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'approved');
+    // the item page: the summary in plain words and the products on the trust card
+    const item = await (await signedIn('colleague@contoso.test')).go('/items/contoso-leave');
+    const text = await item.text();
+    assert.match(text, /In plain words/);
+    assert.match(text, /What it touches:<\/strong> mail; Excel files/);
+    assert.match(text, /Tested on:<\/strong> 0\.3\.0/);
+    // a service that does not answer: tried again, then marked so a reviewer can run it again
+    const dead = async () => { throw new Error('connection refused'); };
+    await c.upload('/items/contoso-leave/versions', '/items/contoso-leave/edit', { version: '1.1.0' }, JSON.stringify(bundle([flow('leave2')])), 'b.json');
+    const v2 = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'contoso-leave' AND v.version = '1.1.0'");
+    await c.post(`/items/contoso-leave/versions/${v2.id}/submit`, {}, '/items/contoso-leave/edit');
+    for (let n = 0; n < 5; n++) await runVerify(S, dead);
+    const gaveUp = await db.get("SELECT status, attempts FROM version_verifications WHERE version_id = ? AND kind = 'tests'", [v2.id]);
+    assert.deepEqual({ ...gaveUp }, { status: 'error', attempts: 5 });
+  } finally {
+    S.config.verify = before;
+    await S.settings.set('store.test_products', '');
+  }
 });

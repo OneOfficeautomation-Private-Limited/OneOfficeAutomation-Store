@@ -19,6 +19,8 @@ import { KINDS, refreshLive, showChecks, checkResults } from './items.mjs';
 import { membersOf, reviewers } from './publishers.mjs';
 import { LANES, REVIEWS, undeclaredHosts, parseHosts } from '../lib/trust.mjs';
 import { stageOf, reviewBlock, approveBlock } from '../lib/stages.mjs';
+import { publicOnly, visibleWhere } from '../lib/visibility.mjs';
+import { KINDS as VERIFY, OPEN as VERIFY_OPEN, verifyBlock } from '../lib/verify.mjs';
 
 const feedPath = (S) => path.join(S.config.dataDir, 'catalogue', 'templates.json');
 
@@ -26,7 +28,7 @@ const feedPath = (S) => path.join(S.config.dataDir, 'catalogue', 'templates.json
 async function approvedTemplates(S) {
   const rows = await S.db.all(`SELECT i.slug, i.name, i.summary, i.category, v.version, v.min_product, v.manifest, v.file_id, p.name AS publisher_name
     FROM items i JOIN item_versions v ON v.id = i.live_version_id JOIN publishers p ON p.id = i.publisher_id
-    WHERE i.kind = 'template' AND i.status = 'live' ORDER BY i.slug`);
+    WHERE i.kind = 'template' AND i.status = 'live' AND ${publicOnly('i')} ORDER BY i.slug`);
   return rows.map((r) => ({ ...r, agents: JSON.parse(r.manifest || '{}').agents ?? [] }));
 }
 
@@ -64,6 +66,27 @@ export async function rescan(S) {
     suspended.push(r.slug);
   }
   return { scanned: rows.length, suspended };
+}
+
+/** The verification card of the review page: what the outside services found (modules/verify.mjs). */
+function verifyCard(ctx, v, rows, services) {
+  if (!rows.length) {
+    if (!services?.runner && !services?.summary) return '';
+    return html`<section class="card"><h2>Verification</h2><p class="muted small">${v.status === 'in_review' ? 'Starts within a minute of sending.' : 'Not run for this version.'}</p></section>`;
+  }
+  const tone = { passed: 'ok', failed: 'p-critical', error: 'p-high' };
+  const word = { queued: 'Waiting', running: 'Running', passed: 'Passed', failed: 'Failed', error: 'Could not run' };
+  const one = (r) => {
+    const a = r.result ? JSON.parse(r.result) : {};
+    const again = v.status === 'in_review' && !VERIFY_OPEN.includes(r.status)
+      ? form(ctx, `/review/versions/${v.id}/verify/${r.kind}`, button('Run again', { kind: 'secondary' }), { cls: 'inline' }) : '';
+    return html`<li>${badge(word[r.status] ?? r.status, tone[r.status] ?? 'warn')} <strong>${VERIFY[r.kind]?.label ?? r.kind}</strong>
+${a.detail ? html`<p class="small">${a.detail}</p>` : ''}
+${a.results?.length ? html`<ul class="small">${a.results.map((t) => html`<li>${t.product}: ${t.status}${t.note ? html` (${t.note})` : ''}</li>`)}</ul>` : ''}
+${a.summary ? html`<p>${a.summary}</p>${a.does?.length ? html`<p class="small"><strong>Does:</strong> ${a.does.join('; ')}</p>` : ''}${a.touches?.length ? html`<p class="small"><strong>Touches:</strong> ${a.touches.join('; ')}</p>` : ''}<p class="muted small">Written by a model from the file and the listing: check it against what you see.</p>` : ''}
+${a.log_url ? html`<p class="small"><a href="${a.log_url}" rel="noopener nofollow">Full log</a></p>` : ''}${again}</li>`;
+  };
+  return html`<section class="card"><h2>Verification</h2><ul class="stages">${rows.map(one)}</ul></section>`;
 }
 
 async function tellMembers(S, publisherId, template, vars) {
@@ -184,13 +207,17 @@ export const reviewModule = {
       member: Boolean(await db.get('SELECT id FROM publisher_members WHERE publisher_id = ? AND user_id = ?', [item.publisher_id, ctx.user.id])),
     });
     const twoPerson = async () => (await S.settings.get('store.two_person_rule')) !== false;
+    // verifications are kept by the verify module; an installation without it has none
+    const verificationsOf = (vId) => db.all('SELECT * FROM version_verifications WHERE version_id = ? ORDER BY id', [vId]).catch(() => []);
+    const verifyHold = async (rows) => verifyBlock(rows, { required: (await S.settings.get('store.verify_required')) !== false });
     const mayActOnVersions = (u) => has(u, 'items.review') || has(u, 'items.approve');
 
     // ---- reports (any signed-in person) ----
-    const liveItem = (slug) => db.get("SELECT * FROM items WHERE slug = ? AND status = 'live'", [str(slug, 60)]);
+    // a private item may be reported by the people of its organisation only
+    const liveItem = (slug, user) => { const vis = visibleWhere(user); return db.get(`SELECT i.* FROM items i WHERE i.slug = ? AND i.status = 'live' AND ${vis.sql}`, [str(slug, 60), ...vis.args]); };
     r.get('/items/:slug/report', need(), async (req, res) => {
       const ctx = req.ctx;
-      const item = await liveItem(req.params.slug);
+      const item = await liveItem(req.params.slug, ctx.user);
       if (!item) return notFound(ctx);
       const reasons = await S.lists.items('report_reasons');
       render(ctx, {
@@ -203,7 +230,7 @@ ${field('Details', textarea('details', '', { rows: 6, max: 4000 }), 'What you sa
     });
     r.post('/items/:slug/report', need(), async (req, res) => {
       const ctx = req.ctx;
-      const item = await liveItem(req.params.slug);
+      const item = await liveItem(req.params.slug, ctx.user);
       if (!item) return notFound(ctx);
       const reasons = await S.lists.items('report_reasons');
       const reason = reasons.some((x) => x.code === req.body.reason) ? req.body.reason : 'other';
@@ -303,7 +330,8 @@ ${form(ctx, `/review/versions/${v.id}/review`, html`<input type="hidden" name="k
 ${field('Note (needed for Changes needed: the publisher reads it)', textarea('note', '', { rows: 3, max: 4000 }))}
 <p>${errors ? html`<span class="muted small">The checks found errors, so it can only go back.</span>` : button('Passed', { name: 'verdict', value: 'pass' })} ${button('Changes needed', { kind: 'danger', name: 'verdict', value: 'changes' })}</p>`)}</li>`;
       };
-      const approveWhy = approveBlock(who, stage, reviews, { twoPerson: tp });
+      const vrows = await verificationsOf(v.id);
+      const approveWhy = approveBlock(who, stage, reviews, { twoPerson: tp }) ?? await verifyHold(vrows);
       const earlier = (await db.all("SELECT version, decided_at FROM item_versions WHERE item_id = ? AND status = 'approved'", [item.id])).sort((a, b) => compareVersions(b.version, a.version));
       const errors = checkResults(v.checks).filter((c) => c.level === 'error').length;
       const lane = LANES[stage.lane];
@@ -315,6 +343,7 @@ ${field('Note (needed for Changes needed: the publisher reads it)', textarea('no
 <section class="card"><h2>${lane.label} lane${v.risk_score != null ? html` <span class="muted small">risk ${v.risk_score} of 100</span>` : ''}</h2><p class="muted small">${lane.text} Needs: ${stage.needed.map((k) => REVIEWS[k].label.toLowerCase()).join(', ')}; ${lane.approvals === 1 ? 'one final approval' : `${lane.approvals} final approvals by different people`}.</p>
 ${risk.length ? html`<ul class="small">${risk.map((x) => html`<li>${x}</li>`)}</ul>` : ''}</section>
 <section class="card"><h2>Automatic checks</h2>${showChecks(v.checks)}</section>
+${verifyCard(ctx, v, vrows, S.config.verify)}
 <section class="card"><h2>What it declares</h2><dl class="kv"><dt>Hosts it calls</dt><dd class="mono small">${item.declared_hosts ?? 'none'}</dd><dt>Found in the file</dt><dd class="mono small">${(manifest?.hosts ?? []).join(', ') || 'none'}</dd>
 <dt>Data</dt><dd>${item.declared_data ?? '—'}</dd><dt>Source code</dt><dd>${item.source_url ? html`<a href="${item.source_url}" rel="noopener nofollow">${item.source_url}</a>` : 'not given'}</dd></dl></section>
 <section class="card"><h2>What it holds</h2>
@@ -397,6 +426,8 @@ ${who.may('items.review') && !who.member ? html`<section class="card"><h2>Send b
       const { reviews, stage } = await stageFor(v);
       const block = approveBlock(await whoFor(ctx, item), stage, reviews, { twoPerson: await twoPerson() });
       if (block) return ctx.redirect(back, block, 'error');
+      const hold = await verifyHold(await verificationsOf(v.id));
+      if (hold) return ctx.redirect(back, hold, 'error');
       const note = str(req.body.note, 2000);
       await db.insert('version_approvals', { version_id: v.id, user_id: ctx.user.id, note: note || null, at: now() });
       await ctx.audit('version.approval', 'item', item.id, { version: v.version, of: stage.approvalsNeeded });
@@ -614,7 +645,7 @@ ${form(ctx, '/review/catalogue', html`${field('templates.json', html`<input type
     r.get('/catalogue/toolkits.json', async (req, res) => {
       const rows = await db.all(`SELECT i.slug, i.name, i.summary, i.toolkit_id, p.slug AS publisher, p.public_key, v.version, v.min_product, v.sha256, v.size, v.decided_at
         FROM items i JOIN publishers p ON p.id = i.publisher_id JOIN item_versions v ON v.id = i.live_version_id
-        WHERE i.kind = 'toolkit' AND i.status = 'live' ORDER BY i.toolkit_id`);
+        WHERE i.kind = 'toolkit' AND i.status = 'live' AND ${publicOnly('i')} ORDER BY i.toolkit_id`);
       const base = S.config.baseUrl.replace(/\/$/, '');
       const body = {
         format: 'ooa-toolkits-1', generated: `${now().replace(' ', 'T')}Z`,
