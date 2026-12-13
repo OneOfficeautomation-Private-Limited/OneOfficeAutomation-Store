@@ -14,7 +14,7 @@ import { parseMultipart, storeFiles, dropTemp, sendFile, showSize } from '@ooa-p
 import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox, heroFull, heroSlim, searchBox, tile, icon, shot, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
 import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
 import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
-import { parseHosts, HOST_OK, undeclaredHosts } from '../lib/trust.mjs';
+import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES } from '../lib/trust.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
 export { KINDS };
@@ -103,6 +103,12 @@ export const itemsModule = {
     sql: (d) => (d === 'mysql'
       ? ['ALTER TABLE items ADD COLUMN declared_hosts TEXT NULL, ADD COLUMN declared_data TEXT NULL, ADD COLUMN source_url VARCHAR(300) NULL']
       : ['ALTER TABLE items ADD COLUMN declared_hosts TEXT', 'ALTER TABLE items ADD COLUMN declared_data TEXT', 'ALTER TABLE items ADD COLUMN source_url TEXT']),
+  }, {
+    // risk score and review lane of a version, worked out when it is sent for review (store phase 1)
+    id: '005',
+    sql: (d) => (d === 'mysql'
+      ? ['ALTER TABLE item_versions ADD COLUMN risk_score INTEGER NULL, ADD COLUMN lane VARCHAR(20) NULL, ADD COLUMN risk MEDIUMTEXT NULL']
+      : ['ALTER TABLE item_versions ADD COLUMN risk_score INTEGER', 'ALTER TABLE item_versions ADD COLUMN lane TEXT', 'ALTER TABLE item_versions ADD COLUMN risk TEXT']),
   }],
   permissions: [
     { key: 'items.download', label: 'Download templates and toolkits', group: 'Store' },
@@ -136,6 +142,13 @@ export const itemsModule = {
     {
       name: 'store_regions', label: 'Store categories: region and law', help: 'Rules of one country or region an item follows.',
       items: ['India: GST e-invoice', 'India: e-way bill', 'Gulf: VAT', 'Arabic documents'].map((l) => ({ code: slugify(l), label: l })),
+    },
+    {
+      name: 'store_risky_actions', label: 'Risky steps (patterns)', help: 'Each label is a pattern of action names; * matches anything (ooa.file/delete*). A template with a matching step gets a higher risk score.',
+      items: [
+        ['delete', '*/delete*'], ['remove', '*/remove*'], ['run-code', 'ooa.coded/*'], ['javascript', '*/*javascript*'], ['execute', '*/execute*'],
+        ['command', '*/*command'], ['send', '*/send*'], ['web-calls', 'ooa.rest/*'], ['credentials', 'ooa.credential_manager/*'],
+      ].map(([code, label]) => ({ code, label })),
     },
     {
       name: 'store_licences', label: 'Licences for items',
@@ -503,6 +516,19 @@ ${field('Source code', input('source_url', it.source_url, { max: 300, placeholde
       return { values: v, tags: await readTags(body) };
     }
 
+    /** The risk of a version being sent: lib/trust.mjs assessRisk on what the store knows of it. */
+    async function riskOf(item, p, v) {
+      const man = JSON.parse(v.manifest || '{}');
+      const patterns = (await S.lists.items('store_risky_actions')).map((x) => x.label);
+      const approved = (await db.all("SELECT version, manifest FROM item_versions WHERE item_id = ? AND status = 'approved'", [item.id])).sort((a, b) => compareVersions(b.version, a.version));
+      const before = new Set(JSON.parse(approved[0]?.manifest || '{}').hosts ?? []);
+      return assessRisk({
+        tier: p.tier, kind: item.kind, warnings: checkResults(v.checks).filter((c) => c.level === 'warning').length,
+        undeclared: undeclaredHosts(man.hosts, parseHosts(item.declared_hosts)), risky: riskyActions(man.actions ?? [], patterns),
+        source: Boolean(item.source_url), hasApproved: approved.length > 0, newHosts: (man.hosts ?? []).some((h) => !before.has(h)),
+      });
+    }
+
     // ---- manage an item ----
     const managed = async (ctx, slug) => {
       const item = await db.get('SELECT * FROM items WHERE slug = ?', [str(slug, 60)]);
@@ -528,7 +554,7 @@ ${item.status === 'withdrawn' ? html`<p class="flash warn">Withdrawn${item.withd
 <section class="card"><h2>Versions</h2>
 ${table(versions, [
   { label: 'Version', cell: (v) => v.version },
-  { label: 'State', cell: (v) => badge(v.status.replace('_', ' '), v.status === 'approved' ? 'ok' : v.status === 'refused' ? 'bad' : 'warn') },
+  { label: 'State', cell: (v) => html`${badge(v.status.replace('_', ' '), v.status === 'approved' ? 'ok' : v.status === 'refused' ? 'bad' : 'warn')}${v.lane ? html` <span class="muted small">${LANES[v.lane]?.label} lane</span>` : ''}` },
   { label: 'Checks', cell: (v) => html`<details><summary>${errorsIn(v.checks) ? `${errorsIn(v.checks)} error(s)` : 'Passed'}</summary>${showChecks(v.checks)}</details>` },
   { label: 'File', cell: (v) => html`<a href="/items/${item.slug}/versions/${v.version}/download">${v.file_name}</a> <span class="muted">${showSize(Number(v.size))}</span>` },
   { label: 'Note', cell: (v) => html`<span class="muted">${v.decision_note ?? ''}</span>` },
@@ -614,13 +640,15 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (item.status === 'withdrawn') return ctx.redirect(`/items/${item.slug}/edit`, 'The item is withdrawn.', 'error');
       const notDeclared = undeclaredHosts(JSON.parse(v.manifest || '{}').hosts, parseHosts(item.declared_hosts));
       if (notDeclared.length) return ctx.redirect(`/items/${item.slug}/edit`, `Declare every host the file calls first (Listing, "Hosts it calls"): ${notDeclared.join(', ')}.`, 'error');
-      await db.update('item_versions', v.id, { status: 'in_review', submitted_at: now() });
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
+      const risk = await riskOf(item, p, v);
+      if (risk.lane === 'deep' && !item.source_url) return ctx.redirect(`/items/${item.slug}/edit`, `This version takes the Deep review lane (risk ${risk.score}), which needs the source code: add it to the listing ("Source code"), then send it again.`, 'error');
+      await db.update('item_versions', v.id, { status: 'in_review', submitted_at: now(), risk_score: risk.score, lane: risk.lane, risk: risk.reasons });
       for (const rv of await reviewers(db, 'items.review')) {
         await S.mail.queue({ to: rv.email, template: 'version.submitted', locale: rv.locale, vars: { publisher: p.name, item: item.name, version: v.version, kind: KINDS[item.kind], id: v.id } });
       }
-      await ctx.audit('version.submit', 'item', item.id, { version: v.version });
-      await ctx.redirect(`/items/${item.slug}/edit`, `Version ${v.version} sent for review. You get an e-mail with the outcome.`);
+      await ctx.audit('version.submit', 'item', item.id, { version: v.version, lane: risk.lane, risk: risk.score });
+      await ctx.redirect(`/items/${item.slug}/edit`, `Version ${v.version} sent for review (${LANES[risk.lane].label} lane). You get an e-mail with the outcome.`);
     });
     r.post('/items/:slug/versions/:id/delete', need('items.publish'), async (req, res) => {
       const ctx = req.ctx;

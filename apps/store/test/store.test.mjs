@@ -161,6 +161,21 @@ test('hosts and actions found in a template; example hosts do not count; declare
   assert.deepEqual(undeclaredHosts(['acme.com', 'evil.com'], ['*.acme.com']), ['evil.com'], '*.acme.com covers acme.com, not other names');
 });
 
+test('risk score and lane: tier, kind, warnings, risky steps and source decide; Fast only for a clean update', () => {
+  assert.deepEqual(riskyActions(['ooa.file/delete', 'ooa.excel/open', 'ooa.email/send', 'ooa.file_transfer/send_command'], ['*/delete*', '*/send*']), ['ooa.email/send', 'ooa.file/delete', 'ooa.file_transfer/send_command']);
+  const base1 = { tier: 'first-party', kind: 'template', warnings: 0, undeclared: [], risky: [], source: true, hasApproved: true, newHosts: false };
+  assert.equal(assessRisk(base1).lane, 'fast');
+  assert.equal(assessRisk({ ...base1, hasApproved: false }).lane, 'standard', 'a first version is never Fast');
+  assert.equal(assessRisk({ ...base1, newHosts: true }).lane, 'standard', 'new hosts are never Fast');
+  assert.equal(assessRisk({ ...base1, source: false }).lane, 'standard', 'no source, no Fast lane');
+  const partner = { ...base1, tier: 'certified-partner', hasApproved: false, source: false };
+  assert.deepEqual([assessRisk(partner).score, assessRisk(partner).lane], [30, 'standard']);
+  const risky = assessRisk({ ...partner, risky: ['a/delete', 'b/send', 'c/run_command'] });
+  assert.deepEqual([risky.score, risky.lane], [60, 'deep']);
+  assert.ok(risky.reasons.some((r) => /Risky steps: a\/delete/.test(r)));
+  assert.equal(assessRisk({ ...partner, kind: 'toolkit', warnings: 1 }).lane, 'deep', 'a partner toolkit with a warning and no source');
+});
+
 test('toolkit checks: the publisher\'s signature must check out', () => {
   const pub = { slug: 'acme', public_key: acme.pub };
   assert.deepEqual(checkToolkit(jar('acme', acme.privateKey), pub).results.filter((r) => r.level === 'error'), []);
@@ -283,6 +298,24 @@ test('declared hosts: a version that calls an undeclared host cannot be sent for
   assert.equal((await db.get("SELECT declared_hosts FROM items WHERE slug = 'rate-fetcher'")).declared_hosts, 'api.other.test2.com\nrates.bank.test2.com');
   await m.post(`/items/rate-fetcher/versions/${v.id}/submit`, {}, '/items/rate-fetcher/edit');
   assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+});
+
+test('lane: a template with risky steps takes the Deep lane and needs its source before it can be sent', async () => {
+  const m = await signedIn('m@acme.test');
+  const listing = { name: 'Mail cleaner', summary: 'Deletes and forwards mail.', category: 'it', licence: 'free-change', support: 'help@acme.test' };
+  await m.post('/publish/new/acme/template', { ...listing, slug: 'mail-cleaner' }, '/publish/new/acme/template');
+  const steps = { id: 'id-mc', name: 'mc', variables: [], steps: [{ id: 's1', action: 'ooa.email/delete', args: {} }, { id: 's2', action: 'ooa.email/send', args: {} }, { id: 's3', action: 'ooa.file_transfer/send_command', args: {} }] };
+  await m.upload('/items/mail-cleaner/versions', '/items/mail-cleaner/edit', { version: '1.0.0' }, JSON.stringify(bundle([steps])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'mail-cleaner'");
+  await m.post(`/items/mail-cleaner/versions/${v.id}/submit`, {}, '/items/mail-cleaner/edit');
+  assert.match(await m.flash('/items/mail-cleaner/edit'), /Deep review lane .*source code/);
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'draft');
+  await m.post('/items/mail-cleaner/edit', { ...listing, source_url: 'https://git.acme.test/mail-cleaner' }, '/items/mail-cleaner/edit');
+  await m.post(`/items/mail-cleaner/versions/${v.id}/submit`, {}, '/items/mail-cleaner/edit');
+  const sent = await db.get('SELECT status, lane, risk_score, risk FROM item_versions WHERE id = ?', [v.id]);
+  assert.deepEqual([sent.status, sent.lane, Number(sent.risk_score)], ['in_review', 'deep', 50]);
+  assert.match(sent.risk, /Risky steps/);
+  assert.equal((await db.get("SELECT lane FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'rate-fetcher'")).lane, 'standard');
 });
 
 test('access: another member cannot manage the item; a refused publisher cannot publish', async () => {
