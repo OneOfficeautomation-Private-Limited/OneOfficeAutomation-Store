@@ -14,7 +14,7 @@ import { parseMultipart, storeFiles, dropTemp, sendFile, showSize } from '@ooa-p
 import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox, heroFull, heroSlim, searchBox, tile, icon, shot, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
 import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
 import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
-import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES } from '../lib/trust.mjs';
+import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
 export { KINDS };
@@ -369,6 +369,7 @@ ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener
 <p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">No version to download.</p>`}
 <dl class="kv"><dt>Publisher</dt><dd><a href="/publishers/${pub.slug}">${pub.name}</a></dd><dt>Version</dt><dd>${live?.version ?? '—'}</dd><dt>Support</dt><dd>${support}</dd></dl>
 ${ctx.user && item.status === 'live' ? html`<p class="small"><a href="/items/${item.slug}/report">Report this item</a></p>` : ''}</section>
+${await trustCard(ctx, item, pub, live)}
 <section class="card"><h2>${pub.name}</h2>${pub.status === 'approved' ? html`<p>${verified(pub.tier)}</p>` : ''}${pub.about ? html`<p class="muted small">${pub.about.slice(0, 220)}${pub.about.length > 220 ? '…' : ''}</p>` : ''}<p><a href="/publishers/${pub.slug}">All items of this publisher ${glyph('arrow')}</a></p></section>
 ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Featured</h2><p class="muted small">${Number(item.featured) ? 'Shown in the Featured row of the store home.' : 'Not in the Featured row.'}</p>${form(ctx, `/review/items/${item.id}/feature`, button(Number(item.featured) ? 'Take out of Featured' : 'Feature on the home page', { kind: 'secondary', name: 'on', value: Number(item.featured) ? '0' : '1' }))}</section>` : ''}
 </aside></div>`,
@@ -527,6 +528,29 @@ ${field('Source code', input('source_url', it.source_url, { max: 300, placeholde
         undeclared: undeclaredHosts(man.hosts, parseHosts(item.declared_hosts)), risky: riskyActions(man.actions ?? [], patterns),
         source: Boolean(item.source_url), hasApproved: approved.length > 0, newHosts: (man.hosts ?? []).some((h) => !before.has(h)),
       });
+    }
+
+    /** The trust card: what the store knows about the current version, like a label on a food packet. */
+    async function trustCard(ctx, item, pub, live) {
+      if (!live) return '';
+      const man = JSON.parse(live.manifest || '{}');
+      const checks = checkResults(live.checks);
+      const warnings = checks.filter((c) => c.level === 'warning').length;
+      // the reviews are kept by the review module; an installation without it shows none
+      const reviews = await db.all("SELECT DISTINCT kind FROM version_reviews WHERE version_id = ? AND verdict = 'pass'", [live.id]).catch(() => []);
+      const kinds = Object.keys(REVIEWS).filter((k) => reviews.some((r) => r.kind === k));
+      const risky = riskyActions(man.actions ?? [], (await S.lists.items('store_risky_actions')).map((x) => x.label));
+      const hosts = parseHosts(item.declared_hosts);
+      const line = (ok, label, text) => html`<li class="${ok ? 't-ok' : 't-warn'}">${glyph(ok ? 'check' : 'alert')}<span><strong>${label}</strong> ${text}</span></li>`;
+      return html`<section class="card trust" aria-labelledby="trust"><h2 id="trust">Trust card</h2><p class="muted small">Version ${live.version}${live.lane ? html` · ${LANES[live.lane]?.label} review lane` : ''}</p><ul>
+${line(pub.status === 'approved', 'Publisher:', `${tierLabel(pub.tier)}${pub.status === 'approved' ? '' : ' (not approved)'}`)}
+${line(!checks.some((c) => c.level === 'error'), 'Automatic checks:', warnings ? `passed, ${warnings} point${warnings === 1 ? '' : 's'} a reviewer looked at` : 'passed')}
+${line(kinds.length > 0 || !live.lane, 'Reviewed:', kinds.length ? kinds.map((k) => REVIEWS[k].label.replace(' review', '').toLowerCase()).join(', ') : 'by a store reviewer')}
+${line(true, 'Calls:', hosts.length ? hosts.join(', ') : 'no outside hosts')}
+${item.kind === 'template' ? line(!risky.length, 'Risky steps:', risky.length ? `${risky.length} (${risky.slice(0, 3).join(', ')}${risky.length > 3 ? ', …' : ''})` : 'none') : line(true, 'Signed:', `by ${pub.slug}, checked by the store and again by the product`)}
+${line(Boolean(item.source_url), 'Source code:', item.source_url ? 'given to the reviewers' : 'not given')}
+${line(true, 'Last scanned:', String(when(ctx, live.scanned_at ?? live.decided_at)))}
+</ul></section>`;
     }
 
     // ---- manage an item ----

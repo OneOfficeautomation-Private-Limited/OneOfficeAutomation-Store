@@ -370,6 +370,18 @@ test('Deep lane: a security review, and two approvals by two people who did not 
   assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'version.approve' AND detail LIKE '%deep%'"));
 });
 
+test('trust card: tier, checks, the reviews done, hosts, risky steps and source of the current version', async () => {
+  const page = await (await fetch(`${base}/items/mail-cleaner`)).text();
+  const card = page.slice(page.indexOf('id="trust"'), page.indexOf('</section>', page.indexOf('id="trust"')));
+  assert.match(card, /Deep review lane/);
+  assert.match(card, /Publisher:<\/strong> Certified partner/);
+  assert.match(card, /Reviewed:<\/strong> technical, content, security/);
+  assert.match(card, /Calls:<\/strong> no outside hosts/);
+  assert.match(card, /class="t-warn"><svg[^>]*>.*<\/svg><span><strong>Risky steps:<\/strong> 3 \(ooa\.email\/delete, ooa\.email\/send, ooa\.file_transfer\/send_command\)/s);
+  assert.match(card, /Source code:<\/strong> given to the reviewers/);
+  assert.doesNotMatch(page, /style=/, 'no inline style');
+});
+
 test('staff roles: a technical reviewer does only the technical review; an auditor reads the log and reviews nothing', async () => {
   const m = await signedIn('m@acme.test');
   await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '1.5.0' }, JSON.stringify(bundle([flow('reader15')])), 'b.json');
