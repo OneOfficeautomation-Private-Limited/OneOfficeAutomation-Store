@@ -333,6 +333,8 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const tags = await tagsOf(item.id);
       const tagRows = (await axes()).map((a) => ({ ...a, chosen: a.items.filter((c) => tags[a.axis].has(c.code)) })).filter((a) => a.chosen.length);
       const download = live && item.status === 'live' ? `/items/${item.slug}/versions/${live.version}/download` : null;
+      const checked = live ? await verified_(live.id) : {};
+      const plain = checked.summary?.status === 'passed' && checked.summary.result.summary ? checked.summary.result : null;
       render(ctx, {
         title: item.name, wide: true,
         hero: heroSlim({
@@ -349,6 +351,7 @@ ${images.length ? html`<div class="gallery">${images.map((im) => html`<figure><a
     : html`<div class="item-visual">${icon(areaIcon(item.category), { cls: 'big' })}<span>${KINDS[item.kind]} · ${area}</span></div>`}
 <nav class="tabs" aria-label="On this page"><a href="#overview">Overview</a><a href="#whats-new">What's new</a><a href="#details">Details</a></nav>
 <section id="overview" aria-labelledby="h-overview"><h2 id="h-overview">Overview</h2>${item.description ? html`<div class="prose">${textBlock(item.description)}</div>` : html`<p>${item.summary}</p>`}
+${plain ? html`<div class="card soft"><h3>In plain words</h3><p>${plain.summary}</p>${plain.does?.length ? html`<p class="small"><strong>What it does:</strong> ${plain.does.join('; ')}</p>` : ''}${plain.touches?.length ? html`<p class="small"><strong>What it touches:</strong> ${plain.touches.join('; ')}</p>` : ''}<p class="muted small">Written by a model from the file and the listing, and read by a store reviewer.</p></div>` : ''}
 <div class="card soft"><h3>How to use it</h3>${howTo(item, pub)}<p class="muted small">Items come from their publishers. Check what an item does and test it before you use it in production.</p></div></section>
 <section id="whats-new" class="section" aria-labelledby="h-new"><h2 id="h-new">What's new</h2>${table(versions, [
   { label: 'Version', cell: (v) => html`${v.version}${v.id === item.live_version_id ? html` ${badge('Current', 'ok')}` : ''}${v.status !== 'approved' ? html` ${badge(v.status, 'warn')}` : ''}` },
@@ -379,7 +382,7 @@ ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener
 <p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">No version to download.</p>`}
 <dl class="kv"><dt>Publisher</dt><dd><a href="/publishers/${pub.slug}">${pub.name}</a></dd><dt>Version</dt><dd>${live?.version ?? '—'}</dd><dt>Support</dt><dd>${support}</dd></dl>
 ${ctx.user && item.status === 'live' ? html`<p class="small"><a href="/items/${item.slug}/report">Report this item</a></p>` : ''}</section>
-${await trustCard(ctx, item, pub, live)}
+${await trustCard(ctx, item, pub, live, checked)}
 <section class="card"><h2>${pub.name}</h2>${pub.status === 'approved' ? html`<p>${verified(pub.tier)}</p>` : ''}${pub.about ? html`<p class="muted small">${pub.about.slice(0, 220)}${pub.about.length > 220 ? '…' : ''}</p>` : ''}<p><a href="/publishers/${pub.slug}">All items of this publisher ${glyph('arrow')}</a></p></section>
 ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Featured</h2><p class="muted small">${Number(item.featured) ? 'Shown in the Featured row of the store home.' : 'Not in the Featured row.'}</p>${form(ctx, `/review/items/${item.id}/feature`, button(Number(item.featured) ? 'Take out of Featured' : 'Feature on the home page', { kind: 'secondary', name: 'on', value: Number(item.featured) ? '0' : '1' }))}</section>` : ''}
 </aside></div>`,
@@ -541,7 +544,12 @@ ${field('Source code', input('source_url', it.source_url, { max: 300, placeholde
     }
 
     /** The trust card: what the store knows about the current version, like a label on a food packet. */
-    async function trustCard(ctx, item, pub, live) {
+    /** The finished verifications of a version by kind (kept by the verify module; none without it). */
+    async function verified_(vId) {
+      const rows = await db.all("SELECT kind, status, result FROM version_verifications WHERE version_id = ? AND status IN ('passed', 'failed')", [vId]).catch(() => []);
+      return Object.fromEntries(rows.map((r) => [r.kind, { status: r.status, result: r.result ? JSON.parse(r.result) : {} }]));
+    }
+    async function trustCard(ctx, item, pub, live, checked = {}) {
       if (!live) return '';
       const man = JSON.parse(live.manifest || '{}');
       const checks = checkResults(live.checks);
@@ -559,6 +567,8 @@ ${line(kinds.length > 0 || !live.lane, 'Reviewed:', kinds.length ? kinds.map((k)
 ${line(true, 'Calls:', hosts.length ? hosts.join(', ') : 'no outside hosts')}
 ${item.kind === 'template' ? line(!risky.length, 'Risky steps:', risky.length ? `${risky.length} (${risky.slice(0, 3).join(', ')}${risky.length > 3 ? ', …' : ''})` : 'none') : line(true, 'Signed:', `by ${pub.slug}, checked by the store and again by the product`)}
 ${line(Boolean(item.source_url), 'Source code:', item.source_url ? 'given to the reviewers' : 'not given')}
+${checked.build ? line(checked.build.status === 'passed', 'Built from source:', checked.build.status === 'passed' ? 'the store built it again and it matches' : 'did not match') : ''}
+${checked.tests ? line(checked.tests.status === 'passed', 'Tested on:', (checked.tests.result.results ?? []).map((t) => `${t.product}${t.status === 'passed' ? '' : ' (failed)'}`).join(', ') || checked.tests.status) : ''}
 ${line(true, 'Last scanned:', when(ctx, live.scanned_at ?? live.decided_at))}
 </ul></section>`;
     }

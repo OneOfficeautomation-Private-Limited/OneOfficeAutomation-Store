@@ -10,6 +10,8 @@ import { hashPassword } from '@ooa-portals/portal-core/auth.mjs';
 import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
 import { modules } from '../src/modules/index.mjs';
 import { rescan } from '../src/modules/review.mjs';
+import { runVerify } from '../src/modules/verify.mjs';
+import { kindsFor, productsFor, verifyBlock, readAnswer, servicesFromEnv } from '../src/lib/verify.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
 import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions } from '../src/lib/checks.mjs';
 import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
@@ -801,4 +803,111 @@ test('private catalogue: a private publisher of an organisation; only its people
   const ad = await signedIn('admin@x.test');
   const zip = Buffer.from(await (await ad.go('/review/catalogue/folder.zip')).arrayBuffer());
   assert.ok(!readZip(zip).some((e) => e.name.startsWith('contoso-payroll/')), 'not in the folder for the public catalogue');
+});
+
+test('verification rules: which kinds run, the product list, what holds up approval, what is kept of an answer', () => {
+  assert.deepEqual(servicesFromEnv({}), { runner: null, summary: null });
+  assert.deepEqual(servicesFromEnv({ STORE_RUNNER_URL: 'https://runner.test/', STORE_RUNNER_TOKEN: 't' }).runner, { url: 'https://runner.test', token: 't' });
+  assert.equal(servicesFromEnv({ STORE_SUMMARY_URL: 'file:///etc' }).summary, null);
+  const both = { runner: { url: 'https://r' }, summary: { url: 'https://s' } };
+  assert.deepEqual(kindsFor({}, {}, { kind: 'toolkit', source_url: 'https://git' }), [], 'off until a service is set');
+  assert.deepEqual(kindsFor(both, {}, { kind: 'toolkit', source_url: 'https://git' }), ['build', 'tests', 'summary']);
+  assert.deepEqual(kindsFor(both, {}, { kind: 'toolkit', source_url: null }), ['tests', 'summary'], 'no source, no build');
+  assert.deepEqual(kindsFor(both, { tests: false }, { kind: 'template' }), ['summary']);
+  assert.deepEqual(kindsFor({ summary: both.summary }, {}, { kind: 'template' }), ['summary']);
+  assert.deepEqual(productsFor('0.3.0, 0.4.1 junk 0.2.0', '0.2.0'), ['0.2.0', '0.3.0', '0.4.1']);
+  assert.deepEqual(productsFor('', null), []);
+  assert.equal(verifyBlock([]), null);
+  assert.match(verifyBlock([{ kind: 'tests', status: 'running' }]), /Waiting for: test matrix/);
+  assert.match(verifyBlock([{ kind: 'build', status: 'failed' }]), /Built from source: failed/);
+  assert.match(verifyBlock([{ kind: 'tests', status: 'error' }]), /run it again/);
+  assert.equal(verifyBlock([{ kind: 'summary', status: 'running' }]), null, 'the summary never holds it up');
+  assert.equal(verifyBlock([{ kind: 'build', status: 'failed' }], { required: false }), null);
+  assert.equal(readAnswer('build', {}).status, 'error');
+  assert.equal(readAnswer('build', { status: 'passed', log_url: 'javascript:alert(1)' }).log_url, null);
+  const t = readAnswer('tests', { status: 'failed', results: [{ product: '0.2.0', status: 'weird' }] });
+  assert.deepEqual(t.results, [{ product: '0.2.0', status: 'failed', note: null }]);
+  assert.deepEqual(readAnswer('summary', { status: 'passed', summary: 'x', does: ['a', 1], touches: 'no' }).does, ['a']);
+});
+
+test('verification services: off until set; then each version in review is sent, answers come back, a failed test run holds up approval', async () => {
+  const before = S.config.verify;
+  const calls = [];
+  const jobs = new Map();
+  let tests = 'failed';
+  const fake = async (url, opts) => {
+    const u = new URL(url);
+    calls.push({ host: u.host, method: opts.method, auth: opts.headers.Authorization, body: opts.body ? JSON.parse(opts.body) : null });
+    if (opts.method === 'POST') { const id = `job-${calls.length}`; jobs.set(id, JSON.parse(opts.body)); return Response.json({ id }); }
+    const job = jobs.get(decodeURIComponent(u.pathname.split('/').pop()));
+    if (job.kind === 'tests') return Response.json({ status: tests, detail: tests === 'failed' ? 'Step 2 stopped on 0.3.0.' : 'All steps ran.', results: job.products.map((product) => ({ product, status: tests })) });
+    return Response.json({ status: 'passed', summary: 'Files leave requests from a mailbox into a workbook.', does: ['reads one mailbox'], touches: ['mail', 'Excel files'] });
+  };
+  try {
+    S.config.verify = {};
+    assert.deepEqual(await runVerify(S, fake), { queued: 0, started: 0, finished: 0 });
+    const c = await signedIn('owner@contoso.test');
+    await c.post('/publish/new/contoso-internal/template', { name: 'Contoso leave filer', slug: 'contoso-leave', summary: 'Files leave.', category: 'hr', licence: 'free-change', support: 'it@contoso.test', source_url: 'https://git.contoso.test/leave' }, '/publish/new/contoso-internal/template');
+    await c.upload('/items/contoso-leave/versions', '/items/contoso-leave/edit', { version: '1.0.0' }, JSON.stringify(bundle([flow('leave')])), 'b.json');
+    const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'contoso-leave'");
+    await c.post(`/items/contoso-leave/versions/${v.id}/submit`, {}, '/items/contoso-leave/edit');
+    assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+
+    S.config.verify = { runner: { url: 'https://runner.test', token: 'runner-token' }, summary: { url: 'https://summary.test', token: 'summary-token' } };
+    await S.settings.set('store.test_products', '0.3.0');
+    await runVerify(S, fake);
+    const rows = async () => Object.fromEntries((await db.all('SELECT kind, status FROM version_verifications WHERE version_id = ?', [v.id])).map((r) => [r.kind, r.status]));
+    assert.deepEqual(await rows(), { tests: 'running', summary: 'running' }, 'a template: no build');
+    const sent = calls.filter((x) => x.method === 'POST' && x.body.item.slug === 'contoso-leave');
+    const testsJob = sent.find((x) => x.body.kind === 'tests');
+    assert.equal(testsJob.host, 'runner.test');
+    assert.equal(testsJob.auth, 'Bearer runner-token');
+    assert.deepEqual(testsJob.body.products, ['0.3.0']);
+    assert.equal(createHash('sha256').update(Buffer.from(testsJob.body.file.base64, 'base64')).digest('hex'), v.sha256, 'the uploaded file itself');
+    assert.equal(sent.find((x) => x.body.kind === 'summary').auth, 'Bearer summary-token');
+
+    // still running: the reviews go on, final approval waits
+    await reviewAndApprove(v.id);
+    assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+    const rv = await signedIn('rev@x.test');
+    const ad = await signedIn('admin@x.test');
+    assert.match(await (await ad.go(`/review/versions/${v.id}`)).text(), /Waiting for: test matrix/);
+    // the test run fails: still held, the page says why and shows each product
+    await runVerify(S, fake);
+    assert.deepEqual(await rows(), { tests: 'failed', summary: 'passed' });
+    const page = await (await ad.go(`/review/versions/${v.id}`)).text();
+    assert.match(page, /Test matrix/);
+    assert.match(page, /Step 2 stopped on 0\.3\.0\./);
+    assert.match(page, /Files leave requests from a mailbox into a workbook\./);
+    assert.match(page, /Test matrix: failed/);
+    await reviewAndApprove(v.id);
+    assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'in_review');
+    // run again after the fix: passes, approval goes through
+    assert.equal((await (await signedIn('o@other.test')).post(`/review/versions/${v.id}/verify/tests`, {}, '/')).status, 403, 'reviewers only');
+    await rv.post(`/review/versions/${v.id}/verify/tests`, {}, `/review/versions/${v.id}`);
+    assert.equal((await rows()).tests, 'queued');
+    tests = 'passed';
+    await runVerify(S, fake);
+    await runVerify(S, fake);
+    assert.equal((await rows()).tests, 'passed');
+    await reviewAndApprove(v.id);
+    assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'approved');
+    // the item page: the summary in plain words and the products on the trust card
+    const item = await (await signedIn('colleague@contoso.test')).go('/items/contoso-leave');
+    const text = await item.text();
+    assert.match(text, /In plain words/);
+    assert.match(text, /What it touches:<\/strong> mail; Excel files/);
+    assert.match(text, /Tested on:<\/strong> 0\.3\.0/);
+    // a service that does not answer: tried again, then marked so a reviewer can run it again
+    const dead = async () => { throw new Error('connection refused'); };
+    await c.upload('/items/contoso-leave/versions', '/items/contoso-leave/edit', { version: '1.1.0' }, JSON.stringify(bundle([flow('leave2')])), 'b.json');
+    const v2 = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'contoso-leave' AND v.version = '1.1.0'");
+    await c.post(`/items/contoso-leave/versions/${v2.id}/submit`, {}, '/items/contoso-leave/edit');
+    for (let n = 0; n < 5; n++) await runVerify(S, dead);
+    const gaveUp = await db.get("SELECT status, attempts FROM version_verifications WHERE version_id = ? AND kind = 'tests'", [v2.id]);
+    assert.deepEqual({ ...gaveUp }, { status: 'error', attempts: 5 });
+  } finally {
+    S.config.verify = before;
+    await S.settings.set('store.test_products', '');
+  }
 });

@@ -2,6 +2,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ssoConfigFromEnv } from '@ooa-portals/portal-core/modules/sso.mjs';
+import { servicesFromEnv } from './lib/verify.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** ONEOFFICEAUTOMATION's public key (the product's License.VENDOR_PUBLIC_KEY): signed template catalogues must check out with it. */
@@ -44,5 +45,7 @@ export function configFromEnv(env = process.env) {
     // single sign-on with oneofficeautomation.com (SSO=on and the SSO_* values; see packages/portal-core/docs/SSO.md)
     sso,
     vendorPublicKey: env.VENDOR_PUBLIC_KEY || VENDOR_PUBLIC_KEY,
+    // verification services (store phase 2): off until set; never the web server itself (README, "Verification services")
+    verify: servicesFromEnv(env),
   };
 }
