@@ -14,7 +14,7 @@ import { runVerify } from '../src/modules/verify.mjs';
 import { kindsFor, productsFor, verifyBlock, readAnswer, servicesFromEnv } from '../src/lib/verify.mjs';
 import { fingerprints, matches } from '../src/lib/similar.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
-import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions } from '../src/lib/checks.mjs';
+import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions, parseBlocked } from '../src/lib/checks.mjs';
 import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
 
 const quiet = { info() {}, warn() {}, error(m) { if (!/job /.test(m)) console.error(m); } };
@@ -39,13 +39,14 @@ function bundle(flows) {
 }
 const flow = (name, args = { text: 'hello' }) => ({ id: `id-${name}`, name, variables: [], steps: [{ id: 's1', action: 'core/log', args }, { id: 's2', action: 'acme.excel/open', args: {} }] });
 /** A toolkit jar signed as `ooa toolkit sign` does (signature over the digest text). */
-function jar(publisher, privateKey, { cls = 'com.acme.Excel', tamper = false } = {}) {
+function jar(publisher, privateKey, { cls = 'com.acme.Excel', tamper = false, extra = [] } = {}) {
   const digest = sha(`${publisher}:${cls}`);
   const signature = sign(null, Buffer.from(tamper ? digest.replace(/^./, (c) => (c === 'a' ? 'b' : 'a')) : digest, 'utf8'), privateKey).toString('base64');
   return writeZip([
     { name: 'META-INF/MANIFEST.MF', data: 'Manifest-Version: 1.0\n' },
     { name: `${cls.replace(/\./g, '/')}.class`, data: Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52]) },
     { name: 'META-INF/ooa-toolkit.json', data: JSON.stringify({ class: cls, publisher, digest, signature }) },
+    ...extra,
   ]);
 }
 /** What `ooa release templates` makes from the folder: a feed signed with the given key. */
@@ -944,4 +945,22 @@ test('similarity: the same agents in another publisher\'s item are flagged; the 
   await m.upload('/items/payroll-copy/versions', '/items/payroll-copy/edit', { version: '1.0.1' }, JSON.stringify(bundle([flow('payroll')])), 'b.json');
   const v2 = await db.get("SELECT v.checks FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'payroll-copy' AND v.version = '1.0.1'");
   assert.equal(JSON.parse(v2.checks).filter((c) => c.code === 'similar').length, 1, 'still the other publisher only');
+});
+
+test('library checks: libraries in a toolkit are listed; a blocked version fails, a newer one passes; licences to check are flagged', async () => {
+  const blocked = parseBlocked(['org.apache.logging.log4j:log4j-core < 2.17.1 — Log4Shell', '*:snakeyaml < 2.0', 'not a rule']);
+  assert.deepEqual(blocked.map((x) => [x.group, x.artifact, x.below, x.reason]), [['org.apache.logging.log4j', 'log4j-core', '2.17.1', 'Log4Shell'], ['*', 'snakeyaml', '2.0', null]]);
+  const pom = (g, a, v) => ({ name: `META-INF/maven/${g}/${a}/pom.properties`, data: `groupId=${g}\nartifactId=${a}\nversion=${v}\n` });
+  const pub = { slug: 'acme', public_key: acme.pub };
+  const old = checkToolkit(jar('acme', acme.privateKey, { extra: [pom('org.apache.logging.log4j', 'log4j-core', '2.14.1'), { name: 'lib/snakeyaml-1.33.jar', data: 'x' }, { name: 'META-INF/LICENSE', data: 'GNU GENERAL PUBLIC LICENSE Version 3' }] }), pub, { blocked });
+  const errors = old.results.filter((r) => r.level === 'error').map((r) => r.text);
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /log4j-core 2\.14\.1 has a known security problem \(Log4Shell\)\. Use 2\.17\.1 or later/);
+  assert.match(errors[1], /snakeyaml 1\.33/);
+  assert.ok(old.results.some((r) => r.level === 'warning' && /GPL \(META-INF\/LICENSE\)/.test(r.text)));
+  assert.deepEqual(old.manifest.libraries.map((l) => `${l.artifact} ${l.version}`), ['log4j-core 2.14.1', 'snakeyaml 1.33']);
+  const fine = checkToolkit(jar('acme', acme.privateKey, { extra: [pom('org.apache.logging.log4j', 'log4j-core', '2.17.2'), { name: 'META-INF/LICENSE', data: 'GNU LESSER GENERAL PUBLIC LICENSE' }] }), pub, { blocked });
+  assert.equal(fine.results.filter((r) => r.level !== 'info').length, 0, 'a newer version and the LGPL pass');
+  // the store's own list is used on upload
+  assert.ok((await S.lists.items('store_blocked_libraries')).some((x) => /log4j-core < 2\.17\.1/.test(x.label)));
 });

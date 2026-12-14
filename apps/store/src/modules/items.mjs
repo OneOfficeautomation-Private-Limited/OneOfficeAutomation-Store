@@ -13,7 +13,7 @@ import { has } from '@ooa-portals/portal-core/rbac.mjs';
 import { parseMultipart, storeFiles, dropTemp, sendFile, showSize } from '@ooa-portals/portal-core/files.mjs';
 import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox, heroFull, heroSlim, searchBox, tile, icon, shot, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
 import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
-import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
+import { checkTemplate, checkToolkit, compareVersions, VERSION_RE, parseBlocked } from '../lib/checks.mjs';
 import { visibleWhere, seesPublisher } from '../lib/visibility.mjs';
 import { fingerprints, matches, similarWarning, isSimilar } from '../lib/similar.mjs';
 import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
@@ -42,6 +42,8 @@ export const showChecks = (checks) => {
   return list.length ? html`<ul class="checks-list">${list.map((c) => html`<li>${badge(c.level === 'error' ? 'Error' : c.level === 'warning' ? 'Check' : 'Info', LEVEL_KIND[c.level])} ${c.text}</li>`)}</ul>` : html`<p class="muted">No findings.</p>`;
 };
 const errorsIn = (checks) => checkResults(checks).filter((c) => c.level === 'error').length;
+/** Known-bad library versions (list store_blocked_libraries), for the toolkit checks. */
+export const blockedLibraries = async (S) => parseBlocked((await S.lists.items('store_blocked_libraries')).map((x) => x.label));
 
 /** What the person may do with an item: see it at all, manage it (publisher), review it. */
 async function access(ctx, item) {
@@ -161,6 +163,17 @@ export const itemsModule = {
       items: [
         ['delete', '*/delete*'], ['remove', '*/remove*'], ['run-code', 'ooa.coded/*'], ['javascript', '*/*javascript*'], ['execute', '*/execute*'],
         ['command', '*/*command'], ['send', '*/send*'], ['web-calls', 'ooa.rest/*'], ['credentials', 'ooa.credential_manager/*'],
+      ].map(([code, label]) => ({ code, label })),
+    },
+    {
+      name: 'store_blocked_libraries', label: 'Blocked library versions',
+      help: 'Libraries with known security problems. Each label: group:artifact < first good version — reason (group may be *). A toolkit holding an older version fails its checks; the daily check takes a live one out.',
+      items: [
+        ['log4shell', 'org.apache.logging.log4j:log4j-core < 2.17.1 — Log4Shell, CVE-2021-44228'],
+        ['text4shell', 'org.apache.commons:commons-text < 1.10.0 — CVE-2022-42889'],
+        ['spring4shell', 'org.springframework:spring-beans < 5.3.18 — Spring4Shell, CVE-2022-22965'],
+        ['snakeyaml', 'org.yaml:snakeyaml < 2.0 — CVE-2022-1471'],
+        ['jackson-databind', 'com.fasterxml.jackson.core:jackson-databind < 2.13.4.2 — CVE-2022-42003'],
       ].map(([code, label]) => ({ code, label })),
     },
     {
@@ -375,6 +388,7 @@ ${item.source_url ? html`<dt>Source code</dt><dd><a href="${item.source_url}" re
 <dt>Licence</dt><dd>${licence}${item.licence_text ? html`<div class="pre small">${item.licence_text}</div>` : ''}</dd>
 ${item.kind === 'toolkit' && item.toolkit_id ? html`<dt>Toolkit id</dt><dd class="mono">${item.toolkit_id}</dd>` : ''}
 ${manifest?.agents ? html`<dt>Agents</dt><dd>${manifest.agents.length}</dd>` : ''}
+${manifest?.libraries?.length ? html`<dt>Libraries</dt><dd>${manifest.libraries.map((l) => `${l.artifact} ${l.version ?? ''}`.trim()).join(', ')}</dd>` : ''}
 ${manifest?.toolkits?.length ? html`<dt>Needs toolkits</dt><dd class="mono small">${manifest.toolkits.join(', ')}</dd>` : ''}
 ${tagRows.map((a) => html`<dt>${a.label}</dt><dd>${a.chosen.map((c, n) => html`${n ? ', ' : ''}<a href="/items?${a.axis}=${c.code}">${c.label}</a>`)}</dd>`)}
 ${item.tags ? html`<dt>Tags</dt><dd>${item.tags}</dd>` : ''}
@@ -677,7 +691,7 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (await db.get('SELECT id FROM item_versions WHERE item_id = ? AND version = ?', [item.id, version])) { await drop(); return ctx.redirect(back, `Version ${version} exists. Delete it first (if not approved) or use a new number.`, 'error'); }
       const buf = await readFile(f.tmp);
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
-      const checked = item.kind === 'toolkit' ? checkToolkit(buf, p) : checkTemplate(buf);
+      const checked = item.kind === 'toolkit' ? checkToolkit(buf, p, { blocked: await blockedLibraries(S) }) : checkTemplate(buf);
       const approvedNewer = (await db.all("SELECT version FROM item_versions WHERE item_id = ? AND status = 'approved'", [item.id])).some((v) => compareVersions(v.version, version) >= 0);
       if (approvedNewer) checked.results.push({ level: 'warning', text: 'An approved version has the same or a higher number; this one will not become the current version.' });
       const notDeclared = undeclaredHosts(checked.manifest?.hosts, parseHosts(item.declared_hosts));

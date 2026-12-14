@@ -112,8 +112,56 @@ export function publicKeyOf(b64) {
 }
 export const keyFingerprint = (b64) => sha256(Buffer.from(String(b64).trim(), 'base64')).slice(0, 16).replace(/(.{4})(?!$)/g, '$1 ');
 
-/** Checks an uploaded toolkit jar against its publisher ({ slug, public_key }). Returns { results, manifest }. */
-export function checkToolkit(buf, publisher) {
+/**
+ * Known-bad library versions, from the list store_blocked_libraries: each label reads
+ * "group:artifact < version — reason" (the group may be *; the reason is optional).
+ */
+export function parseBlocked(labels) {
+  const out = [];
+  for (const l of labels ?? []) {
+    const m = /^\s*([^\s:]+):([^\s<]+)\s*<\s*(\d[\w.]*)\s*(?:(?:—|-{1,2})\s*(.+))?$/.exec(String(l));
+    if (m) out.push({ group: m[1], artifact: m[2], below: m[3], reason: m[4]?.trim() || null });
+  }
+  return out;
+}
+const numericPart = (v) => /^\d+(\.\d+)*/.exec(String(v ?? ''))?.[0] ?? null;
+
+/** The libraries inside a jar: Maven's pom.properties, then nested jars named artifact-version.jar. */
+export function librariesIn(entries) {
+  const libs = new Map();
+  for (const e of entries) {
+    const m = /^META-INF\/maven\/([^/]+)\/([^/]+)\/pom\.properties$/.exec(e.name);
+    if (!m || e.size > 65536) continue;
+    let text = '';
+    try { text = e.read().toString('utf8'); } catch { continue; }
+    const prop = (k) => new RegExp(`^${k}=(.*)$`, 'm').exec(text)?.[1]?.trim();
+    const lib = { group: prop('groupId') ?? m[1], artifact: prop('artifactId') ?? m[2], version: prop('version') ?? null, from: e.name };
+    libs.set(`${lib.group}:${lib.artifact}`, lib);
+  }
+  for (const e of entries) {
+    const m = /(?:^|\/)([A-Za-z][\w.-]*?)-(\d[\w.-]*)\.jar$/.exec(e.name);
+    if (!m || [...libs.values()].some((l) => l.artifact === m[1])) continue;
+    libs.set(`*:${m[1]}`, { group: null, artifact: m[1], version: m[2], from: e.name });
+  }
+  return [...libs.values()].sort((a, b) => a.artifact.localeCompare(b.artifact));
+}
+
+/** Licences that may not fit an item given or sold through the store (found in a jar's licence files). */
+const LICENCE_FLAGS = [['AGPL', /GNU AFFERO GENERAL PUBLIC LICENSE/i], ['GPL', /GNU GENERAL PUBLIC LICENSE/i], ['SSPL', /SERVER SIDE PUBLIC LICENSE/i]];
+export function licenceFlags(entries) {
+  const out = new Set();
+  for (const e of entries) {
+    if (!/(^|\/)(LICEN[CS]E|COPYING|NOTICE)[\w.-]*$/i.test(e.name) || e.size > 1048576) continue;
+    let text = '';
+    try { text = e.read().toString('utf8'); } catch { continue; }
+    for (const [name, re] of LICENCE_FLAGS) if (re.test(text)) { out.add(`${name} (${e.name})`); break; }
+  }
+  return [...out];
+}
+
+/** Checks an uploaded toolkit jar against its publisher ({ slug, public_key }). Returns { results, manifest }.
+ * blocked: parseBlocked(...) of the list store_blocked_libraries. */
+export function checkToolkit(buf, publisher, { blocked = [] } = {}) {
   const results = [];
   const err = (text) => results.push({ level: 'error', text });
   const warn = (text) => results.push({ level: 'warning', text });
@@ -151,7 +199,17 @@ export function checkToolkit(buf, publisher) {
     try { for (const h of hostsIn(e.read().toString('latin1'))) hosts.add(h); } catch { /* an entry that does not read: the zip checks above report it */ }
   }
   info(hosts.size ? `Web addresses in the jar: ${[...hosts].sort().join(', ')}.` : 'No web address written in the jar.');
-  return { results, manifest: { class: cls, publisher: d.publisher, digest: d.digest, classes, hosts: [...hosts].sort() } };
+  // libraries inside the jar: known-bad versions stop it; licences that may not fit go to the reviewer
+  const libraries = librariesIn(entries);
+  if (libraries.length) info(`Libraries: ${libraries.map((l) => `${l.artifact} ${l.version ?? '(no version)'}`).join(', ')}.`);
+  for (const l of libraries) {
+    const v = numericPart(l.version);
+    const bad = blocked.find((b) => b.artifact === l.artifact && (b.group === '*' || !l.group || b.group === l.group) && v && compareVersions(v, b.below) < 0);
+    if (bad) err(`Library ${l.group ? `${l.group}:` : ''}${l.artifact} ${l.version} has a known security problem${bad.reason ? ` (${bad.reason})` : ''}. Use ${bad.below} or later, then sign and upload again.`);
+  }
+  const licences = licenceFlags(entries);
+  if (licences.length) warn(`A licence in the jar may not fit an item in the store: ${licences.join(', ')}. The reviewer checks it.`);
+  return { results, manifest: { class: cls, publisher: d.publisher, digest: d.digest, classes, hosts: [...hosts].sort(), libraries, licences } };
 }
 
 /**
