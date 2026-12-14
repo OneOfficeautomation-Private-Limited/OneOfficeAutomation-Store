@@ -18,6 +18,7 @@ import { visibleWhere, seesPublisher } from '../lib/visibility.mjs';
 import { fingerprints, matches, similarWarning, isSimilar } from '../lib/similar.mjs';
 import { companyRule } from './company.mjs';
 import { ratingsSection, ratingShort } from './ratings.mjs';
+import { diffVersions } from '../lib/compare.mjs';
 import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify, reputationOf, reputationBadges } from './publishers.mjs';
 
@@ -31,12 +32,19 @@ export const MAX_IMAGES = 5;
 export const IMAGE_MB = 2;
 const LEVEL_KIND = { error: 'bad', warning: 'warn', info: '' };
 
-/** The highest approved version becomes the live one; the item is live when it has one (unless withdrawn). */
+/** Update channels (store phase 2): a version is Stable or Preview. */
+export const CHANNELS = { stable: 'Stable', preview: 'Preview' };
+/**
+ * The highest approved Stable version becomes the live one (with none, the highest Preview); a Preview newer than it is
+ * offered beside it. The item is live when it has an approved version (unless withdrawn).
+ */
 export async function refreshLive(db, itemId) {
   const item = await db.get('SELECT * FROM items WHERE id = ?', [itemId]);
-  const ok = (await db.all("SELECT id, version FROM item_versions WHERE item_id = ? AND status = 'approved'", [itemId])).sort((a, b) => compareVersions(b.version, a.version));
+  const ok = (await db.all("SELECT id, version, channel FROM item_versions WHERE item_id = ? AND status = 'approved'", [itemId])).sort((a, b) => compareVersions(b.version, a.version));
+  const live = ok.find((v) => v.channel !== 'preview') ?? ok[0];
+  const preview = live ? ok.find((v) => v.channel === 'preview' && compareVersions(v.version, live.version) > 0 && v.id !== live.id) : null;
   const status = item.status === 'withdrawn' ? 'withdrawn' : ok.length ? 'live' : 'draft';
-  await db.update('items', itemId, { live_version_id: ok[0]?.id ?? null, status, updated_at: now() });
+  await db.update('items', itemId, { live_version_id: live?.id ?? null, preview_version_id: preview?.id ?? null, status, updated_at: now() });
 }
 export const checkResults = (checks) => (Array.isArray(checks) ? checks : JSON.parse(checks || '[]'));
 export const showChecks = (checks) => {
@@ -126,6 +134,12 @@ export const itemsModule = {
     // similarity check (store phase 2): when the publisher confirmed they hold the rights to content found elsewhere
     id: '007',
     sql: (d) => [d === 'mysql' ? 'ALTER TABLE item_versions ADD COLUMN rights_confirmed_at DATETIME NULL' : 'ALTER TABLE item_versions ADD COLUMN rights_confirmed_at TEXT'],
+  }, {
+    // update channels (store phase 2): each version is Stable or Preview; the item offers its newest Preview beside the live one
+    id: '008',
+    sql: (d) => (d === 'mysql'
+      ? ["ALTER TABLE item_versions ADD COLUMN channel VARCHAR(20) NOT NULL DEFAULT 'stable'", 'ALTER TABLE items ADD COLUMN preview_version_id BIGINT NULL']
+      : ["ALTER TABLE item_versions ADD COLUMN channel TEXT NOT NULL DEFAULT 'stable'", 'ALTER TABLE items ADD COLUMN preview_version_id INTEGER']),
   }],
   permissions: [
     { key: 'items.download', label: 'Download templates and toolkits', group: 'Store' },
@@ -345,6 +359,9 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const versions = await db.all(`SELECT * FROM item_versions WHERE item_id = ?${can.manage || can.review ? '' : " AND status = 'approved'"}`, [item.id]);
       versions.sort((a, b) => compareVersions(b.version, a.version));
       const live = versions.find((v) => v.id === item.live_version_id);
+      const preview = versions.find((v) => v.id === item.preview_version_id);
+      // the approved version just below one, for "Compare with"
+      const prevOf = (v) => versions.find((x) => x.status === 'approved' && x.id !== v.id && compareVersions(x.version, v.version) < 0);
       const images = await db.all('SELECT * FROM item_images WHERE item_id = ? ORDER BY sort, id', [item.id]);
       const manifest = live?.manifest ? JSON.parse(live.manifest) : null;
       const licence = await S.lists.label('store_licences', item.licence);
@@ -364,7 +381,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
           meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? html`${verified(pub.tier)}${reputationBadges(await reputationOf(db, pub))}` : ''}
 <span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>${ratingShort(item)}
 ${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${can.private ? html`<span class="badge navy">Your company only</span>` : ''}${item.status !== 'live' ? badge(item.status, 'warn') : ''}`,
-          actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
+          actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${download && preview ? html`<a class="btn secondary" href="/items/${item.slug}/versions/${preview.version}/download">Try preview ${preview.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
         }),
         body: html`${item.status === 'withdrawn' && item.withdrawn_reason ? html`<div class="notice warn">Withdrawn: ${item.withdrawn_reason}</div>` : ''}
 ${rule.limited ? html`<div class="notice warn"><span>Your company allows only the items its store admin approved. ${rule.admin ? 'Approve it below to download it.' : 'Ask your company\'s store admin to approve this one.'}</span></div>` : ''}
@@ -377,10 +394,10 @@ ${images.length ? html`<div class="gallery">${images.map((im) => html`<figure><a
 ${plain ? html`<div class="card soft"><h3>In plain words</h3><p>${plain.summary}</p>${plain.does?.length ? html`<p class="small"><strong>What it does:</strong> ${plain.does.join('; ')}</p>` : ''}${plain.touches?.length ? html`<p class="small"><strong>What it touches:</strong> ${plain.touches.join('; ')}</p>` : ''}<p class="muted small">Written by a model from the file and the listing, and read by a store reviewer.</p></div>` : ''}
 <div class="card soft"><h3>How to use it</h3>${howTo(item, pub)}<p class="muted small">Items come from their publishers. Check what an item does and test it before you use it in production.</p></div></section>
 <section id="whats-new" class="section" aria-labelledby="h-new"><h2 id="h-new">What's new</h2>${table(versions, [
-  { label: 'Version', cell: (v) => html`${v.version}${v.id === item.live_version_id ? html` ${badge('Current', 'ok')}` : ''}${v.status !== 'approved' ? html` ${badge(v.status, 'warn')}` : ''}` },
+  { label: 'Version', cell: (v) => html`${v.version}${v.id === item.live_version_id ? html` ${badge('Current', 'ok')}` : ''}${v.channel === 'preview' ? html` ${badge('Preview', 'warn')}` : ''}${v.status !== 'approved' ? html` ${badge(v.status, 'warn')}` : ''}` },
   { label: 'Works with', cell: (v) => (v.min_product ? `${v.min_product} or later` : 'Any version') },
   { label: 'Approved', cell: (v) => when(ctx, v.decided_at) },
-  { label: 'What changed', cell: (v) => v.notes ?? '' },
+  { label: 'What changed', cell: (v) => html`${v.notes ?? ''}${prevOf(v) ? html` <a class="small" href="/items/${item.slug}/compare?from=${prevOf(v).version}&amp;to=${v.version}">Compare with ${prevOf(v).version}</a>` : ''}` },
   { label: '', cell: (v) => (v.status === 'approved' && item.status === 'live' && !rule.limited ? html`<a href="/items/${item.slug}/versions/${v.version}/download">Download</a>` : '') },
 ], { empty: 'No approved version yet.' })}</section>
 <section id="details" class="section" aria-labelledby="h-details"><h2 id="h-details">Details</h2><div class="card"><dl class="kv">
@@ -422,6 +439,36 @@ ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Fea
       if (!f || !Object.values(IMAGE_TYPES).includes(f.mime)) return notFound(ctx);
       res.set({ 'Content-Type': f.mime, 'Content-Length': String(f.size), 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox", 'Cache-Control': 'public, max-age=86400' });
       createReadStream(path.join(S.config.dataDir, 'files', f.path)).on('error', () => res.destroy()).pipe(res);
+    });
+
+    // what changed between two versions (lib/compare.mjs): approved ones for everyone, any for the publisher and reviewers
+    r.get('/items/:slug/compare', async (req, res) => {
+      const ctx = req.ctx;
+      const item = await db.get('SELECT * FROM items WHERE slug = ?', [str(req.params.slug, 60)]);
+      if (!item) return notFound(ctx);
+      const can = await access(ctx, item);
+      if (!can.see) return notFound(ctx);
+      const pick = (v) => db.get(`SELECT * FROM item_versions WHERE item_id = ? AND version = ?${can.manage || can.review ? '' : " AND status = 'approved'"}`, [item.id, str(v, 40)]);
+      const from = await pick(req.query.from);
+      const to = await pick(req.query.to);
+      if (!from || !to) return notFound(ctx);
+      const parse = (v) => ({ ...v, manifest: JSON.parse(v.manifest || '{}') });
+      const d = diffVersions(item.kind, parse(from), parse(to), (await S.lists.items('store_risky_actions')).map((x) => x.label));
+      const list = (xs) => (xs.length ? html`<ul class="small">${xs.map((x) => html`<li class="mono">${x}</li>`)}</ul>` : html`<span class="muted">—</span>`);
+      render(ctx, {
+        title: `${item.name}: ${from.version} to ${to.version}`, wide: true,
+        body: html`<p class="muted"><a href="/items/${item.slug}#whats-new">${item.name}</a></p><h1>What changed from ${from.version} to ${to.version}</h1>
+${to.notes ? html`<p>${to.notes}</p>` : ''}
+${d.riskyAdded.length ? html`<div class="notice warn"><span>New risky steps: <span class="mono">${d.riskyAdded.join(', ')}</span>. Check what they do before you install it.</span></div>` : ''}
+${d.minProduct ? html`<p>Works with: ${d.minProduct.from ? `${d.minProduct.from} or later` : 'any version'} → ${d.minProduct.to ? `${d.minProduct.to} or later` : 'any version'}</p>` : ''}
+${d.same ? html`<p class="muted">The checks see no difference in what it holds, the hosts it calls or the steps it uses.</p>` : table(d.rows, [
+  { label: 'What', cell: (r) => r.what },
+  { label: 'Added', cell: (r) => list(r.added) },
+  { label: 'Removed', cell: (r) => list(r.removed) },
+  { label: 'Changed', cell: (r) => list(r.changed) },
+])}
+<p class="muted small">From what the store's checks read in each file. Hosts and steps are what a template or toolkit may reach and do: new ones are worth a look before you update.</p>`,
+      });
     });
 
     r.get('/items/:slug/versions/:version/download', need('items.download'), async (req, res) => {
@@ -639,7 +686,7 @@ ${line(true, 'Last scanned:', when(ctx, live.scanned_at ?? live.decided_at))}
 ${item.status === 'withdrawn' ? html`<p class="flash warn">Withdrawn${item.withdrawn_reason ? `: ${item.withdrawn_reason}` : ''}. A reviewer can put it back.</p>` : ''}
 <section class="card"><h2>Versions</h2>
 ${table(versions, [
-  { label: 'Version', cell: (v) => v.version },
+  { label: 'Version', cell: (v) => html`${v.version}${v.channel === 'preview' ? html` ${badge('Preview', 'warn')}` : ''}` },
   { label: 'State', cell: (v) => html`${badge(v.status.replace('_', ' '), v.status === 'approved' ? 'ok' : v.status === 'refused' ? 'bad' : 'warn')}${v.lane ? html` <span class="muted small">${LANES[v.lane]?.label} lane</span>` : ''}` },
   { label: 'Checks', cell: (v) => html`<details><summary>${errorsIn(v.checks) ? `${errorsIn(v.checks)} error(s)` : 'Passed'}</summary>${showChecks(v.checks)}</details>` },
   { label: 'File', cell: (v) => html`<a href="/items/${item.slug}/versions/${v.version}/download">${v.file_name}</a> <span class="muted">${showSize(Number(v.size))}</span>` },
@@ -652,6 +699,7 @@ ${item.status !== 'withdrawn' ? form(ctx, `/items/${item.slug}/versions`, html`<
 ${field('Version', input('version', '', { required: true, max: 40, placeholder: '1.0.0' }))}
 ${field('Works with product version (from)', input('min_product', '', { max: 40, placeholder: 'e.g. 0.2.0; empty: any' }))}</div>
 ${field('What changed', input('notes', '', { max: 1000 }))}
+${field('Channel', select('channel', [{ value: 'stable', label: 'Stable: becomes the current version once approved' }, { value: 'preview', label: 'Preview: offered beside the current version, for people who want to try it' }], 'stable'))}
 ${field(item.kind === 'toolkit' ? 'Signed toolkit jar' : 'Agent bundle (.json from Export on Build > Agents, Public tab)', html`<input type="file" name="file" required accept="${item.kind === 'toolkit' ? '.jar' : '.json'}">`, `Up to ${maxMb} MB. Checked as soon as it arrives.`)}
 <p>${button('Upload and check')}</p>`, { multipart: true }) : ''}</section>
 <section class="card"><h2>Listing</h2>${await listingForm(ctx, `/items/${item.slug}/edit`, item, p)}</section>
@@ -710,6 +758,7 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       const id = await db.insert('item_versions', {
         item_id: item.id, version, notes: str(parsed.fields.notes, 1000) || null, min_product: minProduct || null, file_id: kept[0].id, sha256: f.sha256,
         size: f.size, file_name: f.name, status: 'draft', checks: checked.results, manifest: checked.manifest, created_by: ctx.user.id, created_at: now(),
+        channel: parsed.fields.channel === 'preview' ? 'preview' : 'stable',
       });
       await ctx.audit('version.upload', 'item', item.id, { version, errors: errorsIn(checked.results) });
       const errs = errorsIn(checked.results);

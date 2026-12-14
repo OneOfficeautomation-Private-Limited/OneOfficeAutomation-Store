@@ -14,6 +14,7 @@ import { runVerify } from '../src/modules/verify.mjs';
 import { kindsFor, productsFor, verifyBlock, readAnswer, servicesFromEnv } from '../src/lib/verify.mjs';
 import { fingerprints, matches } from '../src/lib/similar.mjs';
 import { reputation } from '../src/lib/reputation.mjs';
+import { diffVersions } from '../src/lib/compare.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
 import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions, parseBlocked } from '../src/lib/checks.mjs';
 import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
@@ -1104,4 +1105,47 @@ test('collections: staff make one; anyone sees it; Download all gives each item 
   const outsider = await (await signedIn('someone@fabrikam.test')).go('/collections/month-end-close/download');
   assert.deepEqual(readZip(Buffer.from(await outsider.arrayBuffer())).map((e) => e.name).filter((n) => n.startsWith('contoso')), [], 'never another company\'s item');
   assert.equal((await fetch(`${base}/collections/month-end-close/download`, { redirect: 'manual' })).status, 303, 'needs sign-in');
+});
+
+test('update channels: a Preview is offered beside the Stable version; Compare shows what changed', async () => {
+  const d = diffVersions('template',
+    { min_product: '0.2.0', manifest: { agents: [{ path: '/a', sha256: '1' }, { path: '/b', sha256: '2' }], actions: ['core/log'], hosts: [], toolkits: [] } },
+    { min_product: '0.3.0', manifest: { agents: [{ path: '/a', sha256: '9' }, { path: '/c', sha256: '3' }], actions: ['core/log', 'ooa.file/delete_file'], hosts: ['api.acmerates.com'], toolkits: [] } },
+    ['*/delete*']);
+  assert.deepEqual(d.rows.map((r) => [r.what, r.added, r.removed, r.changed]), [
+    ['Agents', ['/c'], ['/b'], ['/a']], ['Steps (actions)', ['ooa.file/delete_file'], [], []], ['Hosts it calls', ['api.acmerates.com'], [], []]]);
+  assert.deepEqual(d.riskyAdded, ['ooa.file/delete_file']);
+  assert.deepEqual(d.minProduct, { from: '0.2.0', to: '0.3.0' });
+  const lib = diffVersions('toolkit', { manifest: { class: 'a.B', libraries: [{ group: 'g', artifact: 'x', version: '1' }] } }, { manifest: { class: 'a.B', libraries: [{ group: 'g', artifact: 'x', version: '2' }] } });
+  assert.deepEqual(lib.rows[0].changed, ['g:x 1 \u2192 2']);
+
+  const m = await signedIn('m@acme.test');
+  const item = await db.get("SELECT * FROM items WHERE slug = 'invoice-reader'");
+  const liveBefore = (await db.get('SELECT version FROM item_versions WHERE id = ?', [item.live_version_id])).version;
+  const two = bundle([flow('reader'), { id: 'id-wait', name: 'wait', variables: [], steps: [{ id: 's1', action: 'core/wait', args: {} }] }]);
+  await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '9.0.0', channel: 'preview', notes: 'Adds a waiting agent' }, JSON.stringify(two), 'b.json');
+  const pv = await db.get("SELECT * FROM item_versions WHERE item_id = ? AND version = '9.0.0'", [item.id]);
+  assert.equal(pv.channel, 'preview');
+  await m.post(`/items/invoice-reader/versions/${pv.id}/submit`, { rights: 'on' }, '/items/invoice-reader/edit');
+  await reviewAndApprove(pv.id);
+  const after = await db.get('SELECT live_version_id, preview_version_id FROM items WHERE id = ?', [item.id]);
+  assert.equal(after.live_version_id, item.live_version_id, 'a Preview does not replace the Stable version');
+  assert.equal(after.preview_version_id, pv.id);
+  const page = await (await m.go('/items/invoice-reader')).text();
+  assert.match(page, /Try preview 9\.0\.0/);
+  assert.match(page, new RegExp(`compare\\?from=${liveBefore.replace(/\./g, '\\.')}&amp;to=9\\.0\\.0`));
+  const cmp = await (await fetch(`${base}/items/invoice-reader/compare?from=${liveBefore}&to=9.0.0`)).text();
+  assert.match(cmp, /What changed from/);
+  assert.match(cmp, /core\/wait/);
+  assert.match(cmp, /Adds a waiting agent/);
+  // drafts are compared only by the publisher and reviewers
+  await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '9.1.0' }, JSON.stringify(two), 'b.json');
+  assert.equal((await fetch(`${base}/items/invoice-reader/compare?from=9.0.0&to=9.1.0`)).status, 404);
+  assert.equal((await m.go('/items/invoice-reader/compare?from=9.0.0&to=9.1.0')).status, 200);
+  // a newer Stable version takes over and the older Preview is no longer offered
+  const sv = await db.get("SELECT id FROM item_versions WHERE item_id = ? AND version = '9.1.0'", [item.id]);
+  await m.post(`/items/invoice-reader/versions/${sv.id}/submit`, { rights: 'on' }, '/items/invoice-reader/edit');
+  await reviewAndApprove(sv.id);
+  const last = await db.get('SELECT live_version_id, preview_version_id FROM items WHERE id = ?', [item.id]);
+  assert.deepEqual([last.live_version_id, last.preview_version_id], [sv.id, null]);
 });

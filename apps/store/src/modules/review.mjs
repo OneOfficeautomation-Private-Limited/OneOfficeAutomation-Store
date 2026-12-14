@@ -352,7 +352,8 @@ ${item.kind === 'template' && manifest ? html`${table(manifest.agents, [{ label:
 ${manifest.toolkits.length ? html`<p>Toolkits used: <span class="mono">${manifest.toolkits.join(', ')}</span></p>` : ''}` : ''}
 <p><a href="/items/${item.slug}/versions/${v.version}/download">Download the file</a> (${showSize(Number(v.size))}, SHA-256 <span class="mono small">${v.sha256}</span>) and open it on a test installation.</p></section>
 <section class="card"><h2>Listing</h2><p><strong>${item.summary}</strong></p>${item.description ? textBlock(item.description) : ''}
-<p class="muted small">Works with: ${v.min_product ? `${v.min_product} or later` : 'any version'} · What changed: ${v.notes ?? '—'} · Approved before: ${earlier.map((e) => e.version).join(', ') || 'none'}</p></section>
+<p class="muted small">Works with: ${v.min_product ? `${v.min_product} or later` : 'any version'} · What changed: ${v.notes ?? '—'} · Approved before: ${earlier.map((e) => e.version).join(', ') || 'none'}${v.channel === 'preview' ? ' · Channel: Preview' : ''}</p>
+${earlier.length ? html`<p><a href="/items/${item.slug}/compare?from=${earlier[0].version}&amp;to=${v.version}">What changed since ${earlier[0].version}</a></p>` : ''}</section>
 </div><aside class="side">
 ${v.status === 'in_review' ? html`<section class="card"><h2>Reviews</h2><ul class="stages">${stage.needed.map(reviewForm)}</ul></section>
 <section class="card"><h2>Final approval</h2><p class="muted small">${stage.approvals.length} of ${stage.approvalsNeeded}${stage.approvals.length ? html`: ${stage.approvals.map((a) => a.user_name).join(', ')}` : ''}</p>

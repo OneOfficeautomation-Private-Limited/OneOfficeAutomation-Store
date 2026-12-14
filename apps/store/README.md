@@ -72,6 +72,15 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
    that now fails (a changed file, a replaced publisher key, a new rule) takes its item out at once, tells the publisher
    and the security reviewers, and is logged.
 
+## Update channels and Compare
+
+Each version is uploaded as **Stable** or **Preview**. The highest approved Stable version is the current one (with
+none, the highest Preview); a newer approved Preview is offered beside it ("Try preview"). Every approved version keeps
+its own download link under What's new, so a company can stay on (pin) the version it tested. **Compare**
+(`/items/SLUG/compare?from=A&to=B`, linked from What's new and the review page) lists what changed between two
+versions from the checks: agents added, removed or changed, steps, toolkits, hosts, libraries and the product version it
+needs; new risky steps are called out.
+
 ## Collections
 
 Staff with `catalogue.manage` put items that go together into a **collection** (Setup > Collections), such as month-end
