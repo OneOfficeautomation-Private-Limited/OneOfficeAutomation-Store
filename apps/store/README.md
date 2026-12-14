@@ -52,6 +52,8 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
    | Fast | an update with no new hosts, its source given, score under 25 | technical review, one approval |
    | Standard | the rest | technical and content reviews, one approval |
    | Deep | score 50 or more; the source must be given | technical, content and security reviews, two approvals |
+   Customer and community publishers never take the Fast lane, and a community developer's first version of an item
+   takes the Deep lane. Those tiers open when `store.open_tiers` lists them.
 5. **Reviews.** Each with its own checklist (lists `review_checklist`, `review_checklist_content`,
    `review_checklist_security`); "Changes needed" sends the version back with a note.
 6. **Final approval** (`items.approve`). Rules in `src/lib/stages.mjs`: nobody reviews or approves an item of a publisher

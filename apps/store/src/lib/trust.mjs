@@ -16,6 +16,8 @@ export const TIERS = {
   private: { label: 'Private publisher', points: 20 },
 };
 export const DEFAULT_OPEN_TIERS = 'first-party,certified-partner,private';
+/** Tiers whose versions never take the Fast lane. */
+export const NEVER_FAST = new Set(['customer', 'community']);
 export const tierLabel = (t) => TIERS[t]?.label ?? 'Approved publisher';
 /** The tiers a reviewer may give now (setting store.open_tiers, comma-separated codes). */
 export const openTiers = (setting) => String(setting ?? DEFAULT_OPEN_TIERS).split(',').map((s) => s.trim()).filter((t) => TIERS[t]);
@@ -82,5 +84,8 @@ export function assessRisk(x) {
   let lane = score >= 50 ? 'deep' : 'standard';
   // Fast: only an update (an approved version exists) with no new hosts, its source given and a low score
   if (lane === 'standard' && score < 25 && x.hasApproved && !x.newHosts && x.source) lane = 'fast';
+  // customer and community publishers (phase 2): never Fast; a community developer's first version of an item goes Deep
+  if (lane === 'fast' && NEVER_FAST.has(x.tier)) lane = 'standard';
+  if (x.tier === 'community' && !x.hasApproved && lane !== 'deep') { lane = 'deep'; reasons.push("A community developer's first version of this item: Deep lane"); }
   return { score, lane, reasons };
 }

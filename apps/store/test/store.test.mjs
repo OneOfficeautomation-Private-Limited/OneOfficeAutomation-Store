@@ -964,3 +964,13 @@ test('library checks: libraries in a toolkit are listed; a blocked version fails
   // the store's own list is used on upload
   assert.ok((await S.lists.items('store_blocked_libraries')).some((x) => /log4j-core < 2\.17\.1/.test(x.label)));
 });
+
+test('customer and community publishers: never the Fast lane; a community developer\'s first version goes Deep', () => {
+  const clean = { kind: 'template', warnings: 0, undeclared: [], risky: [], source: true, newHosts: false };
+  assert.equal(assessRisk({ ...clean, tier: 'first-party', hasApproved: true }).lane, 'fast');
+  assert.equal(assessRisk({ ...clean, tier: 'customer', hasApproved: true }).lane, 'standard');
+  assert.equal(assessRisk({ ...clean, tier: 'community', hasApproved: true }).lane, 'standard');
+  const first = assessRisk({ ...clean, tier: 'community', hasApproved: false });
+  assert.equal(first.lane, 'deep');
+  assert.match(first.reasons.at(-1), /first version/);
+});
