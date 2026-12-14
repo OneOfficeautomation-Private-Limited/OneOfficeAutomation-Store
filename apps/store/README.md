@@ -12,6 +12,7 @@ roles, settings, lists, mail texts and audit log as the support portal). Pages a
 | Anyone | Browse and search, open item pages and version history, read the publisher pages |
 | Member (anyone with an account; no approval) | Download (each download is recorded), report an item, apply to publish |
 | Publisher (a member of an approved publisher) | List items, add screenshots, upload versions, send them for review, withdraw an item, manage the publisher's members and signing key |
+| Company store admin (a member of a customer company) | Choose whether the company's people download any item or only approved ones, and approve items for the company (**My company's items**) |
 | Store reviewer | Approve or refuse publishers (giving a tier), do the technical, content and security reviews of versions, handle reports, withdraw or restore items, publish the signed template catalogue |
 | Technical, Content, Security reviewer | Do only that review of a version; the security reviewer also hears when the daily check suspends an item |
 | Store manager | Approve publishers and change their tier, give the final approval of reviewed versions, keep the lists and the catalogue, read the audit log |
@@ -41,6 +42,8 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
    reported and downloaded only by that organisation's people (and the store's staff), never appear in the public
    catalogue, and carry a "Your company only" badge. Private is open by default; a tier change cannot make a
    publisher private or public.
+   A customer company's **store admin** (role Company store admin) can set the company to "Approved items only": its
+   people then download only the items the admin approved and the company's own private items. Staff are never limited.
 2. **Listing.** Name, area and the **category axes** (core, apps, industry, region and law: lists under Setup > Lists),
    and **what it needs**: the hosts it calls, the data it uses, and where its source code is.
 3. **Automatic checks** (below). They also list the web addresses in the file; one the listing does not declare stops

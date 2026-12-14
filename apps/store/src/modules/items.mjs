@@ -16,6 +16,7 @@ import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '
 import { checkTemplate, checkToolkit, compareVersions, VERSION_RE, parseBlocked } from '../lib/checks.mjs';
 import { visibleWhere, seesPublisher } from '../lib/visibility.mjs';
 import { fingerprints, matches, similarWarning, isSimilar } from '../lib/similar.mjs';
+import { companyRule } from './company.mjs';
 import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
@@ -350,7 +351,8 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const area = item.category_label ?? item.category;
       const tags = await tagsOf(item.id);
       const tagRows = (await axes()).map((a) => ({ ...a, chosen: a.items.filter((c) => tags[a.axis].has(c.code)) })).filter((a) => a.chosen.length);
-      const download = live && item.status === 'live' ? `/items/${item.slug}/versions/${live.version}/download` : null;
+      const rule = await companyRule(db, ctx.user, item);
+      const download = live && item.status === 'live' && !rule.limited ? `/items/${item.slug}/versions/${live.version}/download` : null;
       const checked = live ? await verified_(live.id) : {};
       const plain = checked.summary?.status === 'passed' && checked.summary.result.summary ? checked.summary.result : null;
       render(ctx, {
@@ -364,6 +366,8 @@ ${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${
           actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
         }),
         body: html`${item.status === 'withdrawn' && item.withdrawn_reason ? html`<div class="notice warn">Withdrawn: ${item.withdrawn_reason}</div>` : ''}
+${rule.limited ? html`<div class="notice warn"><span>Your company allows only the items its store admin approved. ${rule.admin ? 'Approve it below to download it.' : 'Ask your company\'s store admin to approve this one.'}</span></div>` : ''}
+${rule.admin && item.status === 'live' && !can.private ? form(ctx, `/company/store/items/${item.id}`, html`<input type="hidden" name="back" value="/items/${item.slug}"><p>${rule.approved ? html`${badge('Approved for your company', 'ok')} ${button('Remove approval', { kind: 'secondary', name: 'approve', value: 'no' })}` : button('Approve for my company', { kind: 'secondary', name: 'approve', value: 'yes' })}</p>`) : ''}
 <div class="split"><div class="main">
 ${images.length ? html`<div class="gallery">${images.map((im) => html`<figure><a href="/items/${item.slug}/images/${im.id}"><img src="/items/${item.slug}/images/${im.id}" alt="${im.caption || `${item.name}, picture`}" loading="lazy"></a>${im.caption ? html`<figcaption>${im.caption}</figcaption>` : ''}</figure>`)}</div>`
     : html`<div class="item-visual">${icon(areaIcon(item.category), { cls: 'big' })}<span>${KINDS[item.kind]} · ${area}</span></div>`}
@@ -376,7 +380,7 @@ ${plain ? html`<div class="card soft"><h3>In plain words</h3><p>${plain.summary}
   { label: 'Works with', cell: (v) => (v.min_product ? `${v.min_product} or later` : 'Any version') },
   { label: 'Approved', cell: (v) => when(ctx, v.decided_at) },
   { label: 'What changed', cell: (v) => v.notes ?? '' },
-  { label: '', cell: (v) => (v.status === 'approved' && item.status === 'live' ? html`<a href="/items/${item.slug}/versions/${v.version}/download">Download</a>` : '') },
+  { label: '', cell: (v) => (v.status === 'approved' && item.status === 'live' && !rule.limited ? html`<a href="/items/${item.slug}/versions/${v.version}/download">Download</a>` : '') },
 ], { empty: 'No approved version yet.' })}</section>
 <section id="details" class="section" aria-labelledby="h-details"><h2 id="h-details">Details</h2><div class="card"><dl class="kv">
 ${live ? html`<dt>File size</dt><dd>${showSize(Number(live.size))}</dd><dt>SHA-256</dt><dd class="mono small">${live.sha256}</dd>` : ''}
@@ -426,6 +430,7 @@ ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Fea
       const v = await db.get('SELECT * FROM item_versions WHERE item_id = ? AND version = ?', [item.id, str(req.params.version, 40)]);
       // others download approved versions of live items; the publisher and reviewers may fetch any version to check it
       if (!v || !can.see || (!(item.status === 'live' && v.status === 'approved') && !can.manage && !can.review)) return notFound(ctx);
+      if (!can.manage && !can.review && (await companyRule(db, ctx.user, item)).limited) return forbidden(ctx);
       const f = await db.get('SELECT * FROM files WHERE id = ?', [v.file_id]);
       if (item.status === 'live' && v.status === 'approved') {
         await db.insert('downloads', { item_id: item.id, version_id: v.id, user_id: ctx.user.id, at: now(), ip: ctx.ip ?? null });

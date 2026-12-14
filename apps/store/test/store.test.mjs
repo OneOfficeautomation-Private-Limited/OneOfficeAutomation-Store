@@ -974,3 +974,35 @@ test('customer and community publishers: never the Fast lane; a community develo
   assert.equal(first.lane, 'deep');
   assert.match(first.reasons.at(-1), /first version/);
 });
+
+test('company store: with "approved items only", a company\'s people download only what its store admin approved and its own items', async () => {
+  const org = (await db.get("SELECT id FROM organisations WHERE name = 'Contoso Test Ltd'")).id;
+  P.compadmin = await person('storeadmin@contoso.test', 'member', ['member', 'company_store_admin']);
+  await db.run('UPDATE users SET org_id = ? WHERE id = ?', [org, P.compadmin]);
+  const ca = await signedIn('storeadmin@contoso.test');
+  const col = await signedIn('colleague@contoso.test');
+  const live = await db.get("SELECT i.*, v.version FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.slug = 'invoice-reader'");
+  assert.ok(live, 'a public live item');
+  const dl = (j, slug, version) => j.go(`/items/${slug}/versions/${version}/download`);
+  // open: nothing changes
+  assert.equal((await dl(col, live.slug, live.version)).status, 200);
+  assert.equal((await col.go('/company/store')).status, 403, 'only the company store admin');
+  await ca.post('/company/store/mode', { mode: 'approved' }, '/company/store');
+  assert.equal((await dl(col, live.slug, live.version)).status, 403);
+  const page = await (await col.go(`/items/${live.slug}`)).text();
+  assert.match(page, /allows only the items its store admin approved/);
+  assert.doesNotMatch(page, new RegExp(`/items/${live.slug}/versions/${live.version}/download"`));
+  // the company's own private items stay open; people outside the company are not limited
+  assert.equal((await dl(col, 'contoso-payroll', '1.0.0')).status, 200);
+  assert.equal((await dl(await signedIn('o@other.test'), live.slug, live.version)).status, 200);
+  // approved by the admin (from the item page): then allowed; the approval is logged
+  assert.match(await (await ca.go(`/items/${live.slug}`)).text(), /Approve for my company/);
+  await ca.post(`/company/store/items/${live.id}`, { approve: 'yes', back: `/items/${live.slug}` }, `/items/${live.slug}`);
+  assert.equal((await dl(col, live.slug, live.version)).status, 200);
+  assert.match(await (await ca.go('/company/store')).text(), /1 item approved/);
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'company.item_approve'"));
+  await ca.post(`/company/store/items/${live.id}`, { approve: 'no' }, '/company/store');
+  assert.equal((await dl(col, live.slug, live.version)).status, 403);
+  await ca.post('/company/store/mode', { mode: 'open' }, '/company/store');
+  assert.equal((await dl(col, live.slug, live.version)).status, 200);
+});
