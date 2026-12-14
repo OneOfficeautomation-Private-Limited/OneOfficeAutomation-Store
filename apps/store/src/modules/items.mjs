@@ -421,7 +421,7 @@ ${await ratingsSection(ctx, item, { manage: can.manage })}
 </div>
 <aside class="side">
 <section class="card">${download ? html`<p><a class="btn big block" href="${download}">Download ${live.version}</a></p>
-<p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">No version to download.</p>`}
+<p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">${rule.limited ? 'Not approved by your company yet.' : 'No version to download.'}</p>`}
 <dl class="kv"><dt>Publisher</dt><dd><a href="/publishers/${pub.slug}">${pub.name}</a></dd><dt>Version</dt><dd>${live?.version ?? '—'}</dd><dt>Support</dt><dd>${support}</dd></dl>
 ${ctx.user && item.status === 'live' ? html`<p class="small"><a href="/items/${item.slug}/report">Report this item</a></p>` : ''}</section>
 ${await trustCard(ctx, item, pub, live, checked)}
@@ -467,7 +467,7 @@ ${d.same ? html`<p class="muted">The checks see no difference in what it holds, 
   { label: 'Removed', cell: (r) => list(r.removed) },
   { label: 'Changed', cell: (r) => list(r.changed) },
 ])}
-<p class="muted small">From what the store's checks read in each file. Hosts and steps are what a template or toolkit may reach and do: new ones are worth a look before you update.</p>`,
+<p class="muted small section">From what the store's checks read in each file. Hosts and steps are what a template or toolkit may reach and do: new ones are worth a look before you update.</p>`,
       });
     });
 

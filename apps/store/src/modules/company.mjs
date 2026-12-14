@@ -65,8 +65,7 @@ export const companyModule = {
 <p class="muted small">With "Approved items only", your company's people download only the items approved below and your company's own private items. Items they downloaded before stay with them.</p>`)}</section>
 <section class="card"><h2>Items</h2><form method="get" action="/company/store" class="filters">${input('q', q, { placeholder: 'Name' })} <button class="btn">Show</button></form>
 ${table(items, [
-  { label: 'Item', cell: (i) => html`<a href="/items/${i.slug}">${i.name}</a> <span class="muted small">${i.kind} · ${i.publisher_name}</span>` },
-  { label: 'State', cell: (i) => (i.publisher_org ? badge('Your company only', 'ok') : i.approved_at ? badge('Approved', 'ok') : badge('Not approved', 'warn')) },
+  { label: 'Item', cell: (i) => html`<a href="/items/${i.slug}">${i.name}</a> <span class="muted small">${i.kind} · ${i.publisher_name}</span><br>${i.publisher_org ? badge('Your company only', 'ok') : i.approved_at ? badge('Approved', 'ok') : badge('Not approved', 'warn')}` },
   { label: '', cell: (i) => (i.publisher_org ? '' : form(ctx, `/company/store/items/${i.id}`, button(i.approved_at ? 'Remove approval' : 'Approve', { kind: i.approved_at ? 'secondary' : '', name: 'approve', value: i.approved_at ? 'no' : 'yes' }), { cls: 'inline' })) },
 ], { empty: 'No item found.' })}</section>`,
       });

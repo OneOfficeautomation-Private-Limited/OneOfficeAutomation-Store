@@ -29,7 +29,7 @@ export const collectionsModule = {
       tbl('collection_items', { id: 'id', collection_id: 'ref!', item_id: 'ref!', sort: 'int!=0' }, { unique: [['collection_id', 'item_id']] }),
     ],
   }],
-  menu: () => [{ href: '/collections', label: 'Collections', group: 'Browse', public: true, order: 13, icon: 'layers' }],
+  menu: () => [{ href: '/collections', label: 'Collections', group: 'Browse', public: true, order: 13, icon: 'list' }],
   setupLinks: () => [{ group: 'Store', href: '/review/collections', label: 'Collections', perm: 'catalogue.manage' }],
   routes(r, S) {
     const db = S.db;

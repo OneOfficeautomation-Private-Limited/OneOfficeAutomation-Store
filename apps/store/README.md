@@ -177,6 +177,7 @@ Single sign-on with oneofficeautomation.com (`SSO=on` and the `SSO_*` values, se
 
 ## Later
 
-- Phase 2: the build runner and the summary service themselves (where they run is the owner's decision), customer and
-  community publishers, ratings.
+- Phase 2, left: the build runner and the summary service themselves (where they run is the owner's decision), and
+  opening the customer and community tiers (`store.open_tiers`); the product's Get from Store following a company's
+  approved items and the Preview channel.
 - Phase 3: paid items (pricing, Razorpay Route, ledger, GST invoices, payouts, promotions), as decided on 13 Dec 2026.
