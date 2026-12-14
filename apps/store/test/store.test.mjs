@@ -1006,3 +1006,48 @@ test('company store: with "approved items only", a company\'s people download on
   await ca.post('/company/store/mode', { mode: 'open' }, '/company/store');
   assert.equal((await dl(col, live.slug, live.version)).status, 200);
 });
+
+test('ratings: only people who downloaded rate, once each; the publisher replies; a reviewer hides one; the item keeps the average', async () => {
+  const item = await db.get("SELECT i.*, v.version FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.slug = 'invoice-reader'");
+  P.rater = await person('rater@x.test', 'member', ['member']);
+  const plain = await signedIn('rater@x.test');
+  await plain.post(`/items/${item.slug}/ratings`, { stars: '5' }, `/items/${item.slug}`);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM item_ratings WHERE item_id = ?', [item.id])).n, 0, 'not before downloading');
+  assert.match(await (await plain.go(`/items/${item.slug}`)).text(), /Download the item to rate it/);
+  await plain.go(`/items/${item.slug}/versions/${item.version}/download`);
+  await plain.post(`/items/${item.slug}/ratings`, { stars: '4', title: 'Saves time', body: 'Reads our invoices well.' }, `/items/${item.slug}`);
+  await plain.post(`/items/${item.slug}/ratings`, { stars: '2', title: 'Changed my mind' }, `/items/${item.slug}`);
+  const other = await signedIn('o@other.test');
+  await other.go(`/items/${item.slug}/versions/${item.version}/download`);
+  await other.post(`/items/${item.slug}/ratings`, { stars: '5', title: 'Great' }, `/items/${item.slug}`);
+  await other.post(`/items/${item.slug}/ratings`, { stars: '9' }, `/items/${item.slug}`);
+  let it = await db.get('SELECT rating_avg, rating_count FROM items WHERE id = ?', [item.id]);
+  assert.deepEqual([Number(it.rating_avg), Number(it.rating_count)], [3.5, 2], 'one per person, the change counts, 9 stars refused');
+  // the publisher: cannot rate their own item, replies
+  const m = await signedIn('m@acme.test');
+  await m.go(`/items/${item.slug}/versions/${item.version}/download`);
+  await m.post(`/items/${item.slug}/ratings`, { stars: '5' }, `/items/${item.slug}`);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM item_ratings WHERE item_id = ?', [item.id])).n, 2);
+  const mine = await db.get('SELECT id FROM item_ratings WHERE item_id = ? AND user_id = ?', [item.id, P.rater]);
+  await m.post(`/items/${item.slug}/ratings/${mine.id}/reply`, { reply: 'Thanks, fixed in 1.2.' }, `/items/${item.slug}`);
+  assert.equal((await plain.post(`/items/${item.slug}/ratings/${mine.id}/reply`, { reply: 'me' }, `/items/${item.slug}`)).status, 403);
+  const page = await (await fetch(`${base}/items/${item.slug}`)).text();
+  assert.match(page, /Changed my mind/);
+  assert.match(page, /Reply from the publisher/);
+  assert.match(page, /Thanks, fixed in 1\.2\./);
+  assert.match(page, /3\.5 \(2\)/);
+  assert.equal((await db.get("SELECT COUNT(*) AS n FROM mail_outbox WHERE template = 'rating.new' AND to_addr = 'm@acme.test'")).n, 2, 'the publisher hears of each new rating, not of changes');
+  // a reviewer hides one with a reason; the average follows; members cannot hide
+  assert.equal((await other.post(`/items/${item.slug}/ratings/${mine.id}/hide`, { hide: 'yes', reason: 'x' }, `/items/${item.slug}`)).status, 403);
+  const rv = await signedIn('rev@x.test');
+  await rv.post(`/items/${item.slug}/ratings/${mine.id}/hide`, { hide: 'yes', reason: '' }, `/items/${item.slug}`);
+  assert.equal((await db.get('SELECT status FROM item_ratings WHERE id = ?', [mine.id])).status, 'shown', 'a reason is needed');
+  await rv.post(`/items/${item.slug}/ratings/${mine.id}/hide`, { hide: 'yes', reason: 'Personal data in the text' }, `/items/${item.slug}`);
+  it = await db.get('SELECT rating_avg, rating_count FROM items WHERE id = ?', [item.id]);
+  assert.deepEqual([Number(it.rating_avg), Number(it.rating_count)], [5, 1]);
+  assert.doesNotMatch(await (await fetch(`${base}/items/${item.slug}`)).text(), /Changed my mind/);
+  assert.match(await (await plain.go(`/items/${item.slug}`)).text(), /Changed my mind/, 'the writer still sees their own, marked hidden');
+  // the card in the lists shows the average
+  assert.match(await (await fetch(`${base}/publishers/acme`)).text(), /5\.0 \(1\)/);
+  assert.match(await (await fetch(`${base}/items?q=invoice+reader`)).text(), /5\.0 \(1\)/, 'and the browse table');
+});

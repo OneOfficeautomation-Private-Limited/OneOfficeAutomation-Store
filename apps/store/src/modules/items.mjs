@@ -17,6 +17,7 @@ import { checkTemplate, checkToolkit, compareVersions, VERSION_RE, parseBlocked 
 import { visibleWhere, seesPublisher } from '../lib/visibility.mjs';
 import { fingerprints, matches, similarWarning, isSimilar } from '../lib/similar.mjs';
 import { companyRule } from './company.mjs';
+import { ratingsSection, ratingShort } from './ratings.mjs';
 import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
@@ -321,7 +322,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
         badges: [`${total} item${total === 1 ? '' : 's'} in the store`, `${pubs.length} publisher${pubs.length === 1 ? '' : 's'}`],
         search: { placeholder: 'Search templates and toolkits' }, filters, sort, state, result, groups, groupsLabel: 'Areas and types',
         columns: [
-          { key: 'name', label: 'Name', width: 36, cls: 'wrap', html: (i) => `<div class="item-row">${i.image_id ? `<img src="/items/${esc(i.slug)}/images/${esc(i.image_id)}" alt="" width="56" height="40" loading="lazy">` : ''}<div><a href="/items/${esc(i.slug)}"><strong>${esc(i.name)}</strong></a>${i.publisher_org ? ' <span class="badge navy">Your company only</span>' : ''}${Number(i.featured) ? ' <span class="badge navy">Featured</span>' : ''}<br><span class="muted">${esc(i.summary)}</span></div></div>` },
+          { key: 'name', label: 'Name', width: 36, cls: 'wrap', html: (i) => `<div class="item-row">${i.image_id ? `<img src="/items/${esc(i.slug)}/images/${esc(i.image_id)}" alt="" width="56" height="40" loading="lazy">` : ''}<div><a href="/items/${esc(i.slug)}"><strong>${esc(i.name)}</strong></a>${i.publisher_org ? ' <span class="badge navy">Your company only</span>' : ''}${Number(i.featured) ? ' <span class="badge navy">Featured</span>' : ''}${Number(i.rating_count) ? ` <span class="rating muted small">★ ${Number(i.rating_avg).toFixed(1)} (${Number(i.rating_count)})</span>` : ''}<br><span class="muted">${esc(i.summary)}</span></div></div>` },
           { key: 'kind', label: 'Type', width: 10, html: (i) => esc(KINDS[i.kind] ?? i.kind) },
           { key: 'category_label', label: 'Area', width: 12, html: (i) => esc(i.category_label ?? i.category) },
           { key: 'publisher_name', label: 'Publisher', width: 16, cls: 'wrap', html: (i) => `<a href="/publishers/${esc(i.publisher_slug)}">${esc(i.publisher_name)}</a>` },
@@ -361,7 +362,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
           crumbs: [['/', 'Store'], [`/items?kind=${item.kind}`, `${KINDS[item.kind]}s`], [`/items?category=${item.category}`, area], item.name],
           title: item.name, lead: item.summary,
           meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? verified(pub.tier) : ''}
-<span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>
+<span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>${ratingShort(item)}
 ${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${can.private ? html`<span class="badge navy">Your company only</span>` : ''}${item.status !== 'live' ? badge(item.status, 'warn') : ''}`,
           actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
         }),
@@ -371,7 +372,7 @@ ${rule.admin && item.status === 'live' && !can.private ? form(ctx, `/company/sto
 <div class="split"><div class="main">
 ${images.length ? html`<div class="gallery">${images.map((im) => html`<figure><a href="/items/${item.slug}/images/${im.id}"><img src="/items/${item.slug}/images/${im.id}" alt="${im.caption || `${item.name}, picture`}" loading="lazy"></a>${im.caption ? html`<figcaption>${im.caption}</figcaption>` : ''}</figure>`)}</div>`
     : html`<div class="item-visual">${icon(areaIcon(item.category), { cls: 'big' })}<span>${KINDS[item.kind]} · ${area}</span></div>`}
-<nav class="tabs" aria-label="On this page"><a href="#overview">Overview</a><a href="#whats-new">What's new</a><a href="#details">Details</a></nav>
+<nav class="tabs" aria-label="On this page"><a href="#overview">Overview</a><a href="#whats-new">What's new</a><a href="#details">Details</a><a href="#ratings">Ratings</a></nav>
 <section id="overview" aria-labelledby="h-overview"><h2 id="h-overview">Overview</h2>${item.description ? html`<div class="prose">${textBlock(item.description)}</div>` : html`<p>${item.summary}</p>`}
 ${plain ? html`<div class="card soft"><h3>In plain words</h3><p>${plain.summary}</p>${plain.does?.length ? html`<p class="small"><strong>What it does:</strong> ${plain.does.join('; ')}</p>` : ''}${plain.touches?.length ? html`<p class="small"><strong>What it touches:</strong> ${plain.touches.join('; ')}</p>` : ''}<p class="muted small">Written by a model from the file and the listing, and read by a store reviewer.</p></div>` : ''}
 <div class="card soft"><h3>How to use it</h3>${howTo(item, pub)}<p class="muted small">Items come from their publishers. Check what an item does and test it before you use it in production.</p></div></section>
@@ -399,6 +400,7 @@ ${item.tags ? html`<dt>Tags</dt><dd>${item.tags}</dd>` : ''}
 <dt>Support</dt><dd>${support}</dd>
 ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener nofollow">${item.homepage}</a></dd>` : ''}
 </dl></div></section>
+${await ratingsSection(ctx, item, { manage: can.manage })}
 </div>
 <aside class="side">
 <section class="card">${download ? html`<p><a class="btn big block" href="${download}">Download ${live.version}</a></p>

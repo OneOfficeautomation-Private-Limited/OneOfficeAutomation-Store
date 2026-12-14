@@ -10,10 +10,10 @@ roles, settings, lists, mail texts and audit log as the support portal). Pages a
 | Person | Can |
 |---|---|
 | Anyone | Browse and search, open item pages and version history, read the publisher pages |
-| Member (anyone with an account; no approval) | Download (each download is recorded), report an item, apply to publish |
-| Publisher (a member of an approved publisher) | List items, add screenshots, upload versions, send them for review, withdraw an item, manage the publisher's members and signing key |
+| Member (anyone with an account; no approval) | Download (each download is recorded), rate and review an item they downloaded, report an item, apply to publish |
+| Publisher (a member of an approved publisher) | List items, add screenshots, upload versions, send them for review, reply to ratings, withdraw an item, manage the publisher's members and signing key |
 | Company store admin (a member of a customer company) | Choose whether the company's people download any item or only approved ones, and approve items for the company (**My company's items**) |
-| Store reviewer | Approve or refuse publishers (giving a tier), do the technical, content and security reviews of versions, handle reports, withdraw or restore items, publish the signed template catalogue |
+| Store reviewer | Approve or refuse publishers (giving a tier), do the technical, content and security reviews of versions, handle reports, hide a review that breaks the rules, withdraw or restore items, publish the signed template catalogue |
 | Technical, Content, Security reviewer | Do only that review of a version; the security reviewer also hears when the daily check suspends an item |
 | Store manager | Approve publishers and change their tier, give the final approval of reviewed versions, keep the lists and the catalogue, read the audit log |
 | Store auditor | Read the audit log |

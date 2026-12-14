@@ -35,7 +35,7 @@ export const itemCard = (i) => html`<article class="item-card">
 <a class="thumb${i.image_id ? '' : ' no-pic'}" href="/items/${i.slug}" tabindex="-1" aria-hidden="true">${i.image_id ? html`<img src="/items/${i.slug}/images/${i.image_id}" alt="" loading="lazy">` : icon(areaIcon(i.category), { cls: 'big' })}</a>
 <div class="body"><div class="row tags"><span class="badge">${KINDS[i.kind]}</span>${i.publisher_org ? html`<span class="badge navy">Your company only</span>` : ''}<span class="muted small">${i.category_label ?? i.category}</span>${Number(i.featured) ? html`<span class="badge navy">Featured</span>` : ''}</div>
 <h3><a href="/items/${i.slug}">${i.name}</a></h3><p class="summary">${i.summary}</p>
-<div class="meta"><a href="/publishers/${i.publisher_slug}">${i.publisher_name}</a><span>${worksWith(i.min_product)}</span></div></div></article>`;
+<div class="meta"><a href="/publishers/${i.publisher_slug}">${i.publisher_name}</a><span>${worksWith(i.min_product)}</span>${Number(i.rating_count) ? html`<span class="rating" aria-label="${Number(i.rating_avg).toFixed(1)} of 5 stars, ${i.rating_count} ratings">★ ${Number(i.rating_avg).toFixed(1)} (${i.rating_count})</span>` : ''}</div></div></article>`;
 
 export const cardGrid = (rows) => html`<div class="cols-3 cards">${rows.map(itemCard)}</div>`;
 /** The badge of an approved publisher: its tier (ONEOFFICEAUTOMATION, Certified partner, ...). */
