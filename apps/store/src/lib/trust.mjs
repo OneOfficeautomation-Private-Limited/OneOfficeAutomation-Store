@@ -64,7 +64,7 @@ export function riskyActions(actions, patterns) {
 
 /**
  * The risk score of a version (0-100) and the lane it takes.
- * in: { tier, kind, warnings, undeclared: [host], risky: [action], source: bool, hasApproved: bool, newHosts: bool }
+ * in: { tier, kind, warnings, undeclared: [host], risky: [action], source: bool, hasApproved: bool, newHosts: bool, similar: bool }
  * out: { score, lane, reasons: [text] }
  */
 export function assessRisk(x) {
@@ -77,6 +77,7 @@ export function assessRisk(x) {
   add(Math.min(40, 20 * (x.undeclared?.length ?? 0)), `Hosts not declared: ${(x.undeclared ?? []).join(', ')}`);
   add(Math.min(30, 10 * (x.risky?.length ?? 0)), `Risky steps: ${(x.risky ?? []).join(', ')}`);
   if (!x.source) add(10, 'No source code given');
+  if (x.similar) add(15, "Holds content found in another publisher's item");
   score = Math.min(100, score);
   let lane = score >= 50 ? 'deep' : 'standard';
   // Fast: only an update (an approved version exists) with no new hosts, its source given and a low score

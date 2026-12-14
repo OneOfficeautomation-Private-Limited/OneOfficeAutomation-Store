@@ -12,6 +12,7 @@ import { modules } from '../src/modules/index.mjs';
 import { rescan } from '../src/modules/review.mjs';
 import { runVerify } from '../src/modules/verify.mjs';
 import { kindsFor, productsFor, verifyBlock, readAnswer, servicesFromEnv } from '../src/lib/verify.mjs';
+import { fingerprints, matches } from '../src/lib/similar.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
 import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions } from '../src/lib/checks.mjs';
 import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
@@ -910,4 +911,37 @@ test('verification services: off until set; then each version in review is sent,
     S.config.verify = before;
     await S.settings.set('store.test_products', '');
   }
+});
+
+test('similarity: the same agents in another publisher\'s item are flagged; the publisher confirms the rights to send it', async () => {
+  const mine = fingerprints('template', { agents: [{ sha256: 'a' }, { sha256: 'b' }] }, 'x');
+  const found = matches(mine, [
+    { item_id: 1, slug: 'one', name: 'One', publisher_name: 'P', prints: ['agent:a'] },
+    { item_id: 1, slug: 'one', name: 'One', publisher_name: 'P', prints: ['agent:b'] },
+    { item_id: 2, slug: 'two', name: 'Two', publisher_name: 'Q', prints: ['agent:z'] },
+  ]);
+  assert.deepEqual(found, [{ slug: 'one', name: 'One', publisher_name: 'P', shared: 2, of: 2 }], 'versions of one item merged');
+  assert.deepEqual(fingerprints('toolkit', { class: 'a.B' }, 'f'), ['file:f', 'class:a.B']);
+
+  const m = await signedIn('m@acme.test');
+  await m.post('/publish/new/acme/template', { name: 'Payroll copy', slug: 'payroll-copy', summary: 'Checks payroll.', category: 'finance', licence: 'free-change', support: 'help@acme.test', source_url: 'https://git.acme.test/p' }, '/publish/new/acme/template');
+  await m.upload('/items/payroll-copy/versions', '/items/payroll-copy/edit', { version: '1.0.0' }, JSON.stringify(bundle([flow('payroll')])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'payroll-copy'");
+  const warn = JSON.parse(v.checks).find((c) => c.code === 'similar');
+  assert.ok(warn, 'flagged');
+  assert.match(warn.text, /a company's private item by a private publisher \(1 of 1\)/, 'a private item is not named');
+  assert.doesNotMatch(warn.text, /Contoso/);
+  assert.match(await (await m.go('/items/payroll-copy/edit')).text(), /I hold the rights/);
+  await m.post(`/items/payroll-copy/versions/${v.id}/submit`, {}, '/items/payroll-copy/edit');
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'draft', 'not without the confirmation');
+  await m.post(`/items/payroll-copy/versions/${v.id}/submit`, { rights: 'on' }, '/items/payroll-copy/edit');
+  const sent = await db.get('SELECT status, rights_confirmed_at, risk FROM item_versions WHERE id = ?', [v.id]);
+  assert.equal(sent.status, 'in_review');
+  assert.ok(sent.rights_confirmed_at);
+  assert.match(sent.risk, /another publisher's item \(\+15\)/);
+  assert.match(await (await (await signedIn('rev@x.test')).go(`/review/versions/${v.id}`)).text(), /confirmed they hold the rights/);
+  // the same publisher's own items never count
+  await m.upload('/items/payroll-copy/versions', '/items/payroll-copy/edit', { version: '1.0.1' }, JSON.stringify(bundle([flow('payroll')])), 'b.json');
+  const v2 = await db.get("SELECT v.checks FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'payroll-copy' AND v.version = '1.0.1'");
+  assert.equal(JSON.parse(v2.checks).filter((c) => c.code === 'similar').length, 1, 'still the other publisher only');
 });

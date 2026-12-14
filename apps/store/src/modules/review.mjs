@@ -345,7 +345,7 @@ ${risk.length ? html`<ul class="small">${risk.map((x) => html`<li>${x}</li>`)}</
 <section class="card"><h2>Automatic checks</h2>${showChecks(v.checks)}</section>
 ${verifyCard(ctx, v, vrows, S.config.verify)}
 <section class="card"><h2>What it declares</h2><dl class="kv"><dt>Hosts it calls</dt><dd class="mono small">${item.declared_hosts ?? 'none'}</dd><dt>Found in the file</dt><dd class="mono small">${(manifest?.hosts ?? []).join(', ') || 'none'}</dd>
-<dt>Data</dt><dd>${item.declared_data ?? '—'}</dd><dt>Source code</dt><dd>${item.source_url ? html`<a href="${item.source_url}" rel="noopener nofollow">${item.source_url}</a>` : 'not given'}</dd></dl></section>
+${v.rights_confirmed_at ? html`<dt>Rights</dt><dd>The publisher confirmed they hold the rights to the content found in another item (${when(ctx, v.rights_confirmed_at)}).</dd>` : ''}<dt>Data</dt><dd>${item.declared_data ?? '—'}</dd><dt>Source code</dt><dd>${item.source_url ? html`<a href="${item.source_url}" rel="noopener nofollow">${item.source_url}</a>` : 'not given'}</dd></dl></section>
 <section class="card"><h2>What it holds</h2>
 ${item.kind === 'toolkit' && manifest ? html`<dl class="kv"><dt>Class</dt><dd class="mono">${manifest.class}</dd><dt>Publisher in the jar</dt><dd class="mono">${manifest.publisher}</dd><dt>Toolkit id (listing)</dt><dd class="mono">${item.toolkit_id}</dd><dt>Classes</dt><dd>${manifest.classes}</dd></dl>` : ''}
 ${item.kind === 'template' && manifest ? html`${table(manifest.agents, [{ label: 'Agent', cell: (a) => a.name }, { label: 'Path', cell: (a) => html`<span class="mono small">${a.path}</span>` }, { label: 'SHA-256', cell: (a) => html`<span class="mono small">${String(a.sha256).slice(0, 12)}…</span>` }])}

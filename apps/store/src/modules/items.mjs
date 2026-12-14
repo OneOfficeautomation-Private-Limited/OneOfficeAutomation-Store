@@ -15,6 +15,7 @@ import { form, input, button, textarea, table, when, badge, pager, pageOf, check
 import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
 import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
 import { visibleWhere, seesPublisher } from '../lib/visibility.mjs';
+import { fingerprints, matches, similarWarning, isSimilar } from '../lib/similar.mjs';
 import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
 import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
 
@@ -117,6 +118,10 @@ export const itemsModule = {
     // when the nightly check last read a version's file again (store phase 1)
     id: '006',
     sql: (d) => [d === 'mysql' ? 'ALTER TABLE item_versions ADD COLUMN scanned_at DATETIME NULL' : 'ALTER TABLE item_versions ADD COLUMN scanned_at TEXT'],
+  }, {
+    // similarity check (store phase 2): when the publisher confirmed they hold the rights to content found elsewhere
+    id: '007',
+    sql: (d) => [d === 'mysql' ? 'ALTER TABLE item_versions ADD COLUMN rights_confirmed_at DATETIME NULL' : 'ALTER TABLE item_versions ADD COLUMN rights_confirmed_at TEXT'],
   }],
   permissions: [
     { key: 'items.download', label: 'Download templates and toolkits', group: 'Store' },
@@ -530,6 +535,21 @@ ${field('Source code', input('source_url', it.source_url, { max: 300, placeholde
       return { values: v, tags: await readTags(body) };
     }
 
+    /**
+     * Other publishers' items that hold the same content (lib/similar.mjs): their approved versions and those in review.
+     * A private publisher's item is not named to people outside its company.
+     */
+    async function similarTo(item, manifest, sha) {
+      const rows = await db.all(`SELECT v.manifest, v.sha256, i.id AS item_id, i.slug, i.name, p.name AS publisher_name, p.org_id FROM item_versions v
+        JOIN items i ON i.id = v.item_id JOIN publishers p ON p.id = i.publisher_id
+        WHERE i.publisher_id <> ? AND i.kind = ? AND v.status IN ('approved', 'in_review')`, [item.publisher_id, item.kind]);
+      const others = rows.map((r) => ({
+        item_id: r.item_id, slug: r.slug, name: r.org_id ? "a company's private item" : r.name, publisher_name: r.org_id ? 'a private publisher' : r.publisher_name,
+        prints: fingerprints(item.kind, JSON.parse(r.manifest || '{}'), r.sha256),
+      }));
+      return matches(fingerprints(item.kind, manifest, sha), others);
+    }
+
     /** The risk of a version being sent: lib/trust.mjs assessRisk on what the store knows of it. */
     async function riskOf(item, p, v) {
       const man = JSON.parse(v.manifest || '{}');
@@ -540,6 +560,7 @@ ${field('Source code', input('source_url', it.source_url, { max: 300, placeholde
         tier: p.tier, kind: item.kind, warnings: checkResults(v.checks).filter((c) => c.level === 'warning').length,
         undeclared: undeclaredHosts(man.hosts, parseHosts(item.declared_hosts)), risky: riskyActions(man.actions ?? [], patterns),
         source: Boolean(item.source_url), hasApproved: approved.length > 0, newHosts: (man.hosts ?? []).some((h) => !before.has(h)),
+        similar: isSimilar(checkResults(v.checks)),
       });
     }
 
@@ -602,7 +623,7 @@ ${table(versions, [
   { label: 'Checks', cell: (v) => html`<details><summary>${errorsIn(v.checks) ? `${errorsIn(v.checks)} error(s)` : 'Passed'}</summary>${showChecks(v.checks)}</details>` },
   { label: 'File', cell: (v) => html`<a href="/items/${item.slug}/versions/${v.version}/download">${v.file_name}</a> <span class="muted">${showSize(Number(v.size))}</span>` },
   { label: 'Note', cell: (v) => html`<span class="muted">${v.decision_note ?? ''}</span>` },
-  { label: '', cell: (v) => html`${v.status === 'draft' && !errorsIn(v.checks) ? form(ctx, `/items/${item.slug}/versions/${v.id}/submit`, button('Send for review'), { cls: 'inline' }) : ''}
+  { label: '', cell: (v) => html`${v.status === 'draft' && !errorsIn(v.checks) ? form(ctx, `/items/${item.slug}/versions/${v.id}/submit`, html`${isSimilar(checkResults(v.checks)) ? html`<p class="small">${checkbox('rights', false, 'I hold the rights to the content the checks found in another item')}</p>` : ''}${button('Send for review')}`, { cls: 'inline' }) : ''}
 ${['draft', 'refused'].includes(v.status) ? form(ctx, `/items/${item.slug}/versions/${v.id}/delete`, button('Delete', { kind: 'secondary' }), { cls: 'inline' }) : ''}` },
 ], { empty: 'No version yet.' })}
 ${keyMissing ? html`<p class="flash warn">Add the publisher's signing key on <a href="/publishers/${p.slug}/manage">the publisher page</a> before uploading a toolkit.</p>` : ''}
@@ -661,6 +682,8 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (approvedNewer) checked.results.push({ level: 'warning', text: 'An approved version has the same or a higher number; this one will not become the current version.' });
       const notDeclared = undeclaredHosts(checked.manifest?.hosts, parseHosts(item.declared_hosts));
       if (notDeclared.length) checked.results.push({ level: 'warning', text: `Not on the listing's "Hosts it calls": ${notDeclared.join(', ')}. Add them to the listing before sending it for review.` });
+      const similar = checked.manifest ? similarWarning(await similarTo(item, checked.manifest, f.sha256)) : null;
+      if (similar) checked.results.push(similar);
       const { kept, problems } = await storeFiles(S, [f], ctx.user.id);
       if (!kept.length) return ctx.redirect(back, problems.join(' ') || 'The file was refused.', 'error');
       const id = await db.insert('item_versions', {
@@ -684,10 +707,12 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (item.status === 'withdrawn') return ctx.redirect(`/items/${item.slug}/edit`, 'The item is withdrawn.', 'error');
       const notDeclared = undeclaredHosts(JSON.parse(v.manifest || '{}').hosts, parseHosts(item.declared_hosts));
       if (notDeclared.length) return ctx.redirect(`/items/${item.slug}/edit`, `Declare every host the file calls first (Listing, "Hosts it calls"): ${notDeclared.join(', ')}.`, 'error');
+      const similar = isSimilar(checkResults(v.checks));
+      if (similar && req.body.rights !== 'on') return ctx.redirect(`/items/${item.slug}/edit`, 'The checks found the same content in another publisher\'s item: tick that you hold the rights to it, then send it again.', 'error');
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
       const risk = await riskOf(item, p, v);
       if (risk.lane === 'deep' && !item.source_url) return ctx.redirect(`/items/${item.slug}/edit`, `This version takes the Deep review lane (risk ${risk.score}), which needs the source code: add it to the listing ("Source code"), then send it again.`, 'error');
-      await db.update('item_versions', v.id, { status: 'in_review', submitted_at: now(), risk_score: risk.score, lane: risk.lane, risk: risk.reasons });
+      await db.update('item_versions', v.id, { status: 'in_review', submitted_at: now(), risk_score: risk.score, lane: risk.lane, risk: risk.reasons, ...(similar ? { rights_confirmed_at: now() } : {}) });
       for (const rv of await reviewers(db, 'items.review')) {
         await S.mail.queue({ to: rv.email, template: 'version.submitted', locale: rv.locale, vars: { publisher: p.name, item: item.name, version: v.version, kind: KINDS[item.kind], id: v.id } });
       }
