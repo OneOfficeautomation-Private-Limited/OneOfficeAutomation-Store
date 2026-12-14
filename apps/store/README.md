@@ -72,6 +72,13 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
    that now fails (a changed file, a replaced publisher key, a new rule) takes its item out at once, tells the publisher
    and the security reviewers, and is logged.
 
+## Collections
+
+Staff with `catalogue.manage` put items that go together into a **collection** (Setup > Collections), such as month-end
+close, and publish it. Anyone sees published collections under Browse > Collections; each person sees only the items
+they may see. **Download all** gives one zip with the current version of each item they may download and a
+`CONTENTS.txt` listing them; each file counts as a download of its item.
+
 ## Automatic checks on every upload
 
 - **Template** (the `.json` that Export gives in the product, on Build > Agents, Public tab): format and version, every

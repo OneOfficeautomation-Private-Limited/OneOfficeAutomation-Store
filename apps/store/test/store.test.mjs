@@ -1073,3 +1073,35 @@ test('publisher reputation: badges for regular updates, quick replies and certif
   assert.match(await (await fetch(`${base}/items/invoice-reader`)).text(), /Certified developer/);
   assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'publisher.certify'"));
 });
+
+test('collections: staff make one; anyone sees it; Download all gives each item the person may have, counted as downloads', async () => {
+  const ad = await signedIn('admin@x.test');
+  assert.equal((await (await signedIn('m@acme.test')).go('/review/collections')).status, 403);
+  await ad.post('/review/collections', { name: 'Month-end close', slug: 'month-end-close', summary: 'Close the books faster.' }, '/review/collections');
+  const c = await db.get("SELECT * FROM collections WHERE slug = 'month-end-close'");
+  for (const [item, sort] of [['invoice-reader', '1'], ['contoso-payroll', '2'], ['no-such-item', '3']]) await ad.post(`/review/collections/${c.id}/items`, { item, sort }, `/review/collections/${c.id}`);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM collection_items WHERE collection_id = ?', [c.id])).n, 2);
+  assert.equal((await fetch(`${base}/collections/month-end-close`)).status, 404, 'a draft is for staff');
+  await ad.post(`/review/collections/${c.id}`, { name: 'Month-end close', summary: 'Close the books faster.', description: 'Reads invoices and checks payroll.', status: 'published', sort: '1' }, `/review/collections/${c.id}`);
+  const list = await (await fetch(`${base}/collections`)).text();
+  assert.match(list, /Month-end close/);
+  assert.match(list, /1 item</, 'the private item is not counted for the public');
+  const pub = await (await fetch(`${base}/collections/month-end-close`)).text();
+  assert.match(pub, /Invoice reader/);
+  assert.doesNotMatch(pub, /Contoso payroll/);
+  const inside = await (await (await signedIn('colleague@contoso.test')).go('/collections/month-end-close')).text();
+  assert.match(inside, /Contoso payroll/, "the company's own people see its item");
+  // download all: a zip with each file and the contents list; downloads counted
+  const before = (await db.get("SELECT downloads FROM items WHERE slug = 'invoice-reader'")).downloads;
+  const r = await (await signedIn('colleague@contoso.test')).go('/collections/month-end-close/download');
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('content-type'), 'application/zip');
+  const names = readZip(Buffer.from(await r.arrayBuffer())).map((e) => e.name).sort();
+  assert.equal(names.length, 3);
+  assert.ok(names.includes('CONTENTS.txt'));
+  assert.ok(names.some((n) => /^invoice-reader-.*\.json$/.test(n)) && names.some((n) => /^contoso-payroll-1\.0\.0\.json$/.test(n)));
+  assert.equal(Number((await db.get("SELECT downloads FROM items WHERE slug = 'invoice-reader'")).downloads), Number(before) + 1);
+  const outsider = await (await signedIn('someone@fabrikam.test')).go('/collections/month-end-close/download');
+  assert.deepEqual(readZip(Buffer.from(await outsider.arrayBuffer())).map((e) => e.name).filter((n) => n.startsWith('contoso')), [], 'never another company\'s item');
+  assert.equal((await fetch(`${base}/collections/month-end-close/download`, { redirect: 'manual' })).status, 303, 'needs sign-in');
+});
