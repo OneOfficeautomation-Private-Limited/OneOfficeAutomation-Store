@@ -65,6 +65,9 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
    failed one holds it up (`store.verify_required`, on).
 7. **Live,** with a **trust card** on the item page: tier, checks, reviews and lane, hosts, risky steps or signature,
    source, last check, and once verified "Built from source" and "Tested on"; the summary shows as "In plain words".
+   The publisher's **reputation** badges show beside its tier: *Updates regularly* (two or more approved versions in
+   the last year, the latest within 120 days), *Replies quickly* (most written reviews answered, half within 3 days) and
+   *Certified developer* (set by the store under the publisher's review page, `publishers.tier`).
 8. **Daily check** (`store.rescan`, on): the file of every live item's current version is read and checked again; one
    that now fails (a changed file, a replaced publisher key, a new rule) takes its item out at once, tells the publisher
    and the security reviewers, and is logged.

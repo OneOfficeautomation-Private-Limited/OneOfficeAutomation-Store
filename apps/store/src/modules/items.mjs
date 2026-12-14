@@ -19,7 +19,7 @@ import { fingerprints, matches, similarWarning, isSimilar } from '../lib/similar
 import { companyRule } from './company.mjs';
 import { ratingsSection, ratingShort } from './ratings.mjs';
 import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
-import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
+import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify, reputationOf, reputationBadges } from './publishers.mjs';
 
 export { KINDS };
 const PAGE = 24;
@@ -361,7 +361,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
         hero: heroSlim({
           crumbs: [['/', 'Store'], [`/items?kind=${item.kind}`, `${KINDS[item.kind]}s`], [`/items?category=${item.category}`, area], item.name],
           title: item.name, lead: item.summary,
-          meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? verified(pub.tier) : ''}
+          meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? html`${verified(pub.tier)}${reputationBadges(await reputationOf(db, pub))}` : ''}
 <span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>${ratingShort(item)}
 ${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${can.private ? html`<span class="badge navy">Your company only</span>` : ''}${item.status !== 'live' ? badge(item.status, 'warn') : ''}`,
           actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,

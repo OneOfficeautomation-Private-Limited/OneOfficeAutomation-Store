@@ -13,6 +13,7 @@ import { rescan } from '../src/modules/review.mjs';
 import { runVerify } from '../src/modules/verify.mjs';
 import { kindsFor, productsFor, verifyBlock, readAnswer, servicesFromEnv } from '../src/lib/verify.mjs';
 import { fingerprints, matches } from '../src/lib/similar.mjs';
+import { reputation } from '../src/lib/reputation.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
 import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions, parseBlocked } from '../src/lib/checks.mjs';
 import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
@@ -1050,4 +1051,25 @@ test('ratings: only people who downloaded rate, once each; the publisher replies
   // the card in the lists shows the average
   assert.match(await (await fetch(`${base}/publishers/acme`)).text(), /5\.0 \(1\)/);
   assert.match(await (await fetch(`${base}/items?q=invoice+reader`)).text(), /5\.0 \(1\)/, 'and the browse table');
+});
+
+test('publisher reputation: badges for regular updates, quick replies and certified developers', async () => {
+  const at = Date.parse('2026-12-14T00:00:00Z');
+  const days = (n) => new Date(at - n * 86400000).toISOString();
+  assert.deepEqual(reputation({ approved: [days(200), days(30)], at }), ['updates']);
+  assert.deepEqual(reputation({ approved: [days(200), days(150)], at }), [], 'the latest is too old');
+  assert.deepEqual(reputation({ approved: [days(30)], at }), [], 'one version is not a rhythm');
+  const quick = [1, 2, 3].map((n) => ({ created_at: days(n + 10), reply_at: days(n + 9) }));
+  assert.deepEqual(reputation({ reviews: quick, at }), ['replies']);
+  assert.deepEqual(reputation({ reviews: [...quick, { created_at: days(5) }, { created_at: days(6) }], at }), [], 'three of five answered is too few');
+  assert.deepEqual(reputation({ reviews: quick.map((r) => ({ ...r, reply_at: days(1) })), at }), [], 'slow replies');
+  assert.deepEqual(reputation({ certified: true, at }), ['certified']);
+  // certified by the store, shown on the publisher and item pages; not by the publisher
+  const p = await db.get("SELECT id FROM publishers WHERE slug = 'acme'");
+  const m = await signedIn('m@acme.test');
+  assert.equal((await m.post(`/review/publishers/${p.id}/certified`, { certified: 'yes' }, '/publish')).status, 403);
+  await (await signedIn('admin@x.test')).post(`/review/publishers/${p.id}/certified`, { certified: 'yes' }, `/review/publishers/${p.id}`);
+  assert.match(await (await fetch(`${base}/publishers/acme`)).text(), /Certified developer/);
+  assert.match(await (await fetch(`${base}/items/invoice-reader`)).text(), /Certified developer/);
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'publisher.certify'"));
 });
