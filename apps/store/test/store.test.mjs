@@ -12,8 +12,11 @@ import { modules } from '../src/modules/index.mjs';
 import { rescan } from '../src/modules/review.mjs';
 import { runVerify } from '../src/modules/verify.mjs';
 import { kindsFor, productsFor, verifyBlock, readAnswer, servicesFromEnv } from '../src/lib/verify.mjs';
+import { fingerprints, matches } from '../src/lib/similar.mjs';
+import { reputation } from '../src/lib/reputation.mjs';
+import { diffVersions } from '../src/lib/compare.mjs';
 import { readZip, writeZip, crc32 } from '../src/lib/zip.mjs';
-import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions } from '../src/lib/checks.mjs';
+import { checkTemplate, checkToolkit, checkCatalogue, bundleChecksum, compareVersions, parseBlocked } from '../src/lib/checks.mjs';
 import { parseHosts, undeclaredHosts, assessRisk, riskyActions } from '../src/lib/trust.mjs';
 
 const quiet = { info() {}, warn() {}, error(m) { if (!/job /.test(m)) console.error(m); } };
@@ -38,13 +41,14 @@ function bundle(flows) {
 }
 const flow = (name, args = { text: 'hello' }) => ({ id: `id-${name}`, name, variables: [], steps: [{ id: 's1', action: 'core/log', args }, { id: 's2', action: 'acme.excel/open', args: {} }] });
 /** A toolkit jar signed as `ooa toolkit sign` does (signature over the digest text). */
-function jar(publisher, privateKey, { cls = 'com.acme.Excel', tamper = false } = {}) {
+function jar(publisher, privateKey, { cls = 'com.acme.Excel', tamper = false, extra = [] } = {}) {
   const digest = sha(`${publisher}:${cls}`);
   const signature = sign(null, Buffer.from(tamper ? digest.replace(/^./, (c) => (c === 'a' ? 'b' : 'a')) : digest, 'utf8'), privateKey).toString('base64');
   return writeZip([
     { name: 'META-INF/MANIFEST.MF', data: 'Manifest-Version: 1.0\n' },
     { name: `${cls.replace(/\./g, '/')}.class`, data: Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52]) },
     { name: 'META-INF/ooa-toolkit.json', data: JSON.stringify({ class: cls, publisher, digest, signature }) },
+    ...extra,
   ]);
 }
 /** What `ooa release templates` makes from the folder: a feed signed with the given key. */
@@ -910,4 +914,238 @@ test('verification services: off until set; then each version in review is sent,
     S.config.verify = before;
     await S.settings.set('store.test_products', '');
   }
+});
+
+test('similarity: the same agents in another publisher\'s item are flagged; the publisher confirms the rights to send it', async () => {
+  const mine = fingerprints('template', { agents: [{ sha256: 'a' }, { sha256: 'b' }] }, 'x');
+  const found = matches(mine, [
+    { item_id: 1, slug: 'one', name: 'One', publisher_name: 'P', prints: ['agent:a'] },
+    { item_id: 1, slug: 'one', name: 'One', publisher_name: 'P', prints: ['agent:b'] },
+    { item_id: 2, slug: 'two', name: 'Two', publisher_name: 'Q', prints: ['agent:z'] },
+  ]);
+  assert.deepEqual(found, [{ slug: 'one', name: 'One', publisher_name: 'P', shared: 2, of: 2 }], 'versions of one item merged');
+  assert.deepEqual(fingerprints('toolkit', { class: 'a.B' }, 'f'), ['file:f', 'class:a.B']);
+
+  const m = await signedIn('m@acme.test');
+  await m.post('/publish/new/acme/template', { name: 'Payroll copy', slug: 'payroll-copy', summary: 'Checks payroll.', category: 'finance', licence: 'free-change', support: 'help@acme.test', source_url: 'https://git.acme.test/p' }, '/publish/new/acme/template');
+  await m.upload('/items/payroll-copy/versions', '/items/payroll-copy/edit', { version: '1.0.0' }, JSON.stringify(bundle([flow('payroll')])), 'b.json');
+  const v = await db.get("SELECT v.* FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'payroll-copy'");
+  const warn = JSON.parse(v.checks).find((c) => c.code === 'similar');
+  assert.ok(warn, 'flagged');
+  assert.match(warn.text, /a company's private item by a private publisher \(1 of 1\)/, 'a private item is not named');
+  assert.doesNotMatch(warn.text, /Contoso/);
+  assert.match(await (await m.go('/items/payroll-copy/edit')).text(), /I hold the rights/);
+  await m.post(`/items/payroll-copy/versions/${v.id}/submit`, {}, '/items/payroll-copy/edit');
+  assert.equal((await db.get('SELECT status FROM item_versions WHERE id = ?', [v.id])).status, 'draft', 'not without the confirmation');
+  await m.post(`/items/payroll-copy/versions/${v.id}/submit`, { rights: 'on' }, '/items/payroll-copy/edit');
+  const sent = await db.get('SELECT status, rights_confirmed_at, risk FROM item_versions WHERE id = ?', [v.id]);
+  assert.equal(sent.status, 'in_review');
+  assert.ok(sent.rights_confirmed_at);
+  assert.match(sent.risk, /another publisher's item \(\+15\)/);
+  assert.match(await (await (await signedIn('rev@x.test')).go(`/review/versions/${v.id}`)).text(), /confirmed they hold the rights/);
+  // the same publisher's own items never count
+  await m.upload('/items/payroll-copy/versions', '/items/payroll-copy/edit', { version: '1.0.1' }, JSON.stringify(bundle([flow('payroll')])), 'b.json');
+  const v2 = await db.get("SELECT v.checks FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.slug = 'payroll-copy' AND v.version = '1.0.1'");
+  assert.equal(JSON.parse(v2.checks).filter((c) => c.code === 'similar').length, 1, 'still the other publisher only');
+});
+
+test('library checks: libraries in a toolkit are listed; a blocked version fails, a newer one passes; licences to check are flagged', async () => {
+  const blocked = parseBlocked(['org.apache.logging.log4j:log4j-core < 2.17.1 — Log4Shell', '*:snakeyaml < 2.0', 'not a rule']);
+  assert.deepEqual(blocked.map((x) => [x.group, x.artifact, x.below, x.reason]), [['org.apache.logging.log4j', 'log4j-core', '2.17.1', 'Log4Shell'], ['*', 'snakeyaml', '2.0', null]]);
+  const pom = (g, a, v) => ({ name: `META-INF/maven/${g}/${a}/pom.properties`, data: `groupId=${g}\nartifactId=${a}\nversion=${v}\n` });
+  const pub = { slug: 'acme', public_key: acme.pub };
+  const old = checkToolkit(jar('acme', acme.privateKey, { extra: [pom('org.apache.logging.log4j', 'log4j-core', '2.14.1'), { name: 'lib/snakeyaml-1.33.jar', data: 'x' }, { name: 'META-INF/LICENSE', data: 'GNU GENERAL PUBLIC LICENSE Version 3' }] }), pub, { blocked });
+  const errors = old.results.filter((r) => r.level === 'error').map((r) => r.text);
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /log4j-core 2\.14\.1 has a known security problem \(Log4Shell\)\. Use 2\.17\.1 or later/);
+  assert.match(errors[1], /snakeyaml 1\.33/);
+  assert.ok(old.results.some((r) => r.level === 'warning' && /GPL \(META-INF\/LICENSE\)/.test(r.text)));
+  assert.deepEqual(old.manifest.libraries.map((l) => `${l.artifact} ${l.version}`), ['log4j-core 2.14.1', 'snakeyaml 1.33']);
+  const fine = checkToolkit(jar('acme', acme.privateKey, { extra: [pom('org.apache.logging.log4j', 'log4j-core', '2.17.2'), { name: 'META-INF/LICENSE', data: 'GNU LESSER GENERAL PUBLIC LICENSE' }] }), pub, { blocked });
+  assert.equal(fine.results.filter((r) => r.level !== 'info').length, 0, 'a newer version and the LGPL pass');
+  // the store's own list is used on upload
+  assert.ok((await S.lists.items('store_blocked_libraries')).some((x) => /log4j-core < 2\.17\.1/.test(x.label)));
+});
+
+test('customer and community publishers: never the Fast lane; a community developer\'s first version goes Deep', () => {
+  const clean = { kind: 'template', warnings: 0, undeclared: [], risky: [], source: true, newHosts: false };
+  assert.equal(assessRisk({ ...clean, tier: 'first-party', hasApproved: true }).lane, 'fast');
+  assert.equal(assessRisk({ ...clean, tier: 'customer', hasApproved: true }).lane, 'standard');
+  assert.equal(assessRisk({ ...clean, tier: 'community', hasApproved: true }).lane, 'standard');
+  const first = assessRisk({ ...clean, tier: 'community', hasApproved: false });
+  assert.equal(first.lane, 'deep');
+  assert.match(first.reasons.at(-1), /first version/);
+});
+
+test('company store: with "approved items only", a company\'s people download only what its store admin approved and its own items', async () => {
+  const org = (await db.get("SELECT id FROM organisations WHERE name = 'Contoso Test Ltd'")).id;
+  P.compadmin = await person('storeadmin@contoso.test', 'member', ['member', 'company_store_admin']);
+  await db.run('UPDATE users SET org_id = ? WHERE id = ?', [org, P.compadmin]);
+  const ca = await signedIn('storeadmin@contoso.test');
+  const col = await signedIn('colleague@contoso.test');
+  const live = await db.get("SELECT i.*, v.version FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.slug = 'invoice-reader'");
+  assert.ok(live, 'a public live item');
+  const dl = (j, slug, version) => j.go(`/items/${slug}/versions/${version}/download`);
+  // open: nothing changes
+  assert.equal((await dl(col, live.slug, live.version)).status, 200);
+  assert.equal((await col.go('/company/store')).status, 403, 'only the company store admin');
+  await ca.post('/company/store/mode', { mode: 'approved' }, '/company/store');
+  assert.equal((await dl(col, live.slug, live.version)).status, 403);
+  const page = await (await col.go(`/items/${live.slug}`)).text();
+  assert.match(page, /allows only the items its store admin approved/);
+  assert.doesNotMatch(page, new RegExp(`/items/${live.slug}/versions/${live.version}/download"`));
+  // the company's own private items stay open; people outside the company are not limited
+  assert.equal((await dl(col, 'contoso-payroll', '1.0.0')).status, 200);
+  assert.equal((await dl(await signedIn('o@other.test'), live.slug, live.version)).status, 200);
+  // approved by the admin (from the item page): then allowed; the approval is logged
+  assert.match(await (await ca.go(`/items/${live.slug}`)).text(), /Approve for my company/);
+  await ca.post(`/company/store/items/${live.id}`, { approve: 'yes', back: `/items/${live.slug}` }, `/items/${live.slug}`);
+  assert.equal((await dl(col, live.slug, live.version)).status, 200);
+  assert.match(await (await ca.go('/company/store')).text(), /1 item approved/);
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'company.item_approve'"));
+  await ca.post(`/company/store/items/${live.id}`, { approve: 'no' }, '/company/store');
+  assert.equal((await dl(col, live.slug, live.version)).status, 403);
+  await ca.post('/company/store/mode', { mode: 'open' }, '/company/store');
+  assert.equal((await dl(col, live.slug, live.version)).status, 200);
+});
+
+test('ratings: only people who downloaded rate, once each; the publisher replies; a reviewer hides one; the item keeps the average', async () => {
+  const item = await db.get("SELECT i.*, v.version FROM items i JOIN item_versions v ON v.id = i.live_version_id WHERE i.slug = 'invoice-reader'");
+  P.rater = await person('rater@x.test', 'member', ['member']);
+  const plain = await signedIn('rater@x.test');
+  await plain.post(`/items/${item.slug}/ratings`, { stars: '5' }, `/items/${item.slug}`);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM item_ratings WHERE item_id = ?', [item.id])).n, 0, 'not before downloading');
+  assert.match(await (await plain.go(`/items/${item.slug}`)).text(), /Download the item to rate it/);
+  await plain.go(`/items/${item.slug}/versions/${item.version}/download`);
+  await plain.post(`/items/${item.slug}/ratings`, { stars: '4', title: 'Saves time', body: 'Reads our invoices well.' }, `/items/${item.slug}`);
+  await plain.post(`/items/${item.slug}/ratings`, { stars: '2', title: 'Changed my mind' }, `/items/${item.slug}`);
+  const other = await signedIn('o@other.test');
+  await other.go(`/items/${item.slug}/versions/${item.version}/download`);
+  await other.post(`/items/${item.slug}/ratings`, { stars: '5', title: 'Great' }, `/items/${item.slug}`);
+  await other.post(`/items/${item.slug}/ratings`, { stars: '9' }, `/items/${item.slug}`);
+  let it = await db.get('SELECT rating_avg, rating_count FROM items WHERE id = ?', [item.id]);
+  assert.deepEqual([Number(it.rating_avg), Number(it.rating_count)], [3.5, 2], 'one per person, the change counts, 9 stars refused');
+  // the publisher: cannot rate their own item, replies
+  const m = await signedIn('m@acme.test');
+  await m.go(`/items/${item.slug}/versions/${item.version}/download`);
+  await m.post(`/items/${item.slug}/ratings`, { stars: '5' }, `/items/${item.slug}`);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM item_ratings WHERE item_id = ?', [item.id])).n, 2);
+  const mine = await db.get('SELECT id FROM item_ratings WHERE item_id = ? AND user_id = ?', [item.id, P.rater]);
+  await m.post(`/items/${item.slug}/ratings/${mine.id}/reply`, { reply: 'Thanks, fixed in 1.2.' }, `/items/${item.slug}`);
+  assert.equal((await plain.post(`/items/${item.slug}/ratings/${mine.id}/reply`, { reply: 'me' }, `/items/${item.slug}`)).status, 403);
+  const page = await (await fetch(`${base}/items/${item.slug}`)).text();
+  assert.match(page, /Changed my mind/);
+  assert.match(page, /Reply from the publisher/);
+  assert.match(page, /Thanks, fixed in 1\.2\./);
+  assert.match(page, /3\.5 \(2\)/);
+  assert.equal((await db.get("SELECT COUNT(*) AS n FROM mail_outbox WHERE template = 'rating.new' AND to_addr = 'm@acme.test'")).n, 2, 'the publisher hears of each new rating, not of changes');
+  // a reviewer hides one with a reason; the average follows; members cannot hide
+  assert.equal((await other.post(`/items/${item.slug}/ratings/${mine.id}/hide`, { hide: 'yes', reason: 'x' }, `/items/${item.slug}`)).status, 403);
+  const rv = await signedIn('rev@x.test');
+  await rv.post(`/items/${item.slug}/ratings/${mine.id}/hide`, { hide: 'yes', reason: '' }, `/items/${item.slug}`);
+  assert.equal((await db.get('SELECT status FROM item_ratings WHERE id = ?', [mine.id])).status, 'shown', 'a reason is needed');
+  await rv.post(`/items/${item.slug}/ratings/${mine.id}/hide`, { hide: 'yes', reason: 'Personal data in the text' }, `/items/${item.slug}`);
+  it = await db.get('SELECT rating_avg, rating_count FROM items WHERE id = ?', [item.id]);
+  assert.deepEqual([Number(it.rating_avg), Number(it.rating_count)], [5, 1]);
+  assert.doesNotMatch(await (await fetch(`${base}/items/${item.slug}`)).text(), /Changed my mind/);
+  assert.match(await (await plain.go(`/items/${item.slug}`)).text(), /Changed my mind/, 'the writer still sees their own, marked hidden');
+  // the card in the lists shows the average
+  assert.match(await (await fetch(`${base}/publishers/acme`)).text(), /5\.0 \(1\)/);
+  assert.match(await (await fetch(`${base}/items?q=invoice+reader`)).text(), /5\.0 \(1\)/, 'and the browse table');
+});
+
+test('publisher reputation: badges for regular updates, quick replies and certified developers', async () => {
+  const at = Date.parse('2026-12-14T00:00:00Z');
+  const days = (n) => new Date(at - n * 86400000).toISOString();
+  assert.deepEqual(reputation({ approved: [days(200), days(30)], at }), ['updates']);
+  assert.deepEqual(reputation({ approved: [days(200), days(150)], at }), [], 'the latest is too old');
+  assert.deepEqual(reputation({ approved: [days(30)], at }), [], 'one version is not a rhythm');
+  const quick = [1, 2, 3].map((n) => ({ created_at: days(n + 10), reply_at: days(n + 9) }));
+  assert.deepEqual(reputation({ reviews: quick, at }), ['replies']);
+  assert.deepEqual(reputation({ reviews: [...quick, { created_at: days(5) }, { created_at: days(6) }], at }), [], 'three of five answered is too few');
+  assert.deepEqual(reputation({ reviews: quick.map((r) => ({ ...r, reply_at: days(1) })), at }), [], 'slow replies');
+  assert.deepEqual(reputation({ certified: true, at }), ['certified']);
+  // certified by the store, shown on the publisher and item pages; not by the publisher
+  const p = await db.get("SELECT id FROM publishers WHERE slug = 'acme'");
+  const m = await signedIn('m@acme.test');
+  assert.equal((await m.post(`/review/publishers/${p.id}/certified`, { certified: 'yes' }, '/publish')).status, 403);
+  await (await signedIn('admin@x.test')).post(`/review/publishers/${p.id}/certified`, { certified: 'yes' }, `/review/publishers/${p.id}`);
+  assert.match(await (await fetch(`${base}/publishers/acme`)).text(), /Certified developer/);
+  assert.match(await (await fetch(`${base}/items/invoice-reader`)).text(), /Certified developer/);
+  assert.ok(await db.get("SELECT id FROM audit_log WHERE action = 'publisher.certify'"));
+});
+
+test('collections: staff make one; anyone sees it; Download all gives each item the person may have, counted as downloads', async () => {
+  const ad = await signedIn('admin@x.test');
+  assert.equal((await (await signedIn('m@acme.test')).go('/review/collections')).status, 403);
+  await ad.post('/review/collections', { name: 'Month-end close', slug: 'month-end-close', summary: 'Close the books faster.' }, '/review/collections');
+  const c = await db.get("SELECT * FROM collections WHERE slug = 'month-end-close'");
+  for (const [item, sort] of [['invoice-reader', '1'], ['contoso-payroll', '2'], ['no-such-item', '3']]) await ad.post(`/review/collections/${c.id}/items`, { item, sort }, `/review/collections/${c.id}`);
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM collection_items WHERE collection_id = ?', [c.id])).n, 2);
+  assert.equal((await fetch(`${base}/collections/month-end-close`)).status, 404, 'a draft is for staff');
+  await ad.post(`/review/collections/${c.id}`, { name: 'Month-end close', summary: 'Close the books faster.', description: 'Reads invoices and checks payroll.', status: 'published', sort: '1' }, `/review/collections/${c.id}`);
+  const list = await (await fetch(`${base}/collections`)).text();
+  assert.match(list, /Month-end close/);
+  assert.match(list, /1 item</, 'the private item is not counted for the public');
+  const pub = await (await fetch(`${base}/collections/month-end-close`)).text();
+  assert.match(pub, /Invoice reader/);
+  assert.doesNotMatch(pub, /Contoso payroll/);
+  const inside = await (await (await signedIn('colleague@contoso.test')).go('/collections/month-end-close')).text();
+  assert.match(inside, /Contoso payroll/, "the company's own people see its item");
+  // download all: a zip with each file and the contents list; downloads counted
+  const before = (await db.get("SELECT downloads FROM items WHERE slug = 'invoice-reader'")).downloads;
+  const r = await (await signedIn('colleague@contoso.test')).go('/collections/month-end-close/download');
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('content-type'), 'application/zip');
+  const names = readZip(Buffer.from(await r.arrayBuffer())).map((e) => e.name).sort();
+  assert.equal(names.length, 3);
+  assert.ok(names.includes('CONTENTS.txt'));
+  assert.ok(names.some((n) => /^invoice-reader-.*\.json$/.test(n)) && names.some((n) => /^contoso-payroll-1\.0\.0\.json$/.test(n)));
+  assert.equal(Number((await db.get("SELECT downloads FROM items WHERE slug = 'invoice-reader'")).downloads), Number(before) + 1);
+  const outsider = await (await signedIn('someone@fabrikam.test')).go('/collections/month-end-close/download');
+  assert.deepEqual(readZip(Buffer.from(await outsider.arrayBuffer())).map((e) => e.name).filter((n) => n.startsWith('contoso')), [], 'never another company\'s item');
+  assert.equal((await fetch(`${base}/collections/month-end-close/download`, { redirect: 'manual' })).status, 303, 'needs sign-in');
+});
+
+test('update channels: a Preview is offered beside the Stable version; Compare shows what changed', async () => {
+  const d = diffVersions('template',
+    { min_product: '0.2.0', manifest: { agents: [{ path: '/a', sha256: '1' }, { path: '/b', sha256: '2' }], actions: ['core/log'], hosts: [], toolkits: [] } },
+    { min_product: '0.3.0', manifest: { agents: [{ path: '/a', sha256: '9' }, { path: '/c', sha256: '3' }], actions: ['core/log', 'ooa.file/delete_file'], hosts: ['api.acmerates.com'], toolkits: [] } },
+    ['*/delete*']);
+  assert.deepEqual(d.rows.map((r) => [r.what, r.added, r.removed, r.changed]), [
+    ['Agents', ['/c'], ['/b'], ['/a']], ['Steps (actions)', ['ooa.file/delete_file'], [], []], ['Hosts it calls', ['api.acmerates.com'], [], []]]);
+  assert.deepEqual(d.riskyAdded, ['ooa.file/delete_file']);
+  assert.deepEqual(d.minProduct, { from: '0.2.0', to: '0.3.0' });
+  const lib = diffVersions('toolkit', { manifest: { class: 'a.B', libraries: [{ group: 'g', artifact: 'x', version: '1' }] } }, { manifest: { class: 'a.B', libraries: [{ group: 'g', artifact: 'x', version: '2' }] } });
+  assert.deepEqual(lib.rows[0].changed, ['g:x 1 \u2192 2']);
+
+  const m = await signedIn('m@acme.test');
+  const item = await db.get("SELECT * FROM items WHERE slug = 'invoice-reader'");
+  const liveBefore = (await db.get('SELECT version FROM item_versions WHERE id = ?', [item.live_version_id])).version;
+  const two = bundle([flow('reader'), { id: 'id-wait', name: 'wait', variables: [], steps: [{ id: 's1', action: 'core/wait', args: {} }] }]);
+  await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '9.0.0', channel: 'preview', notes: 'Adds a waiting agent' }, JSON.stringify(two), 'b.json');
+  const pv = await db.get("SELECT * FROM item_versions WHERE item_id = ? AND version = '9.0.0'", [item.id]);
+  assert.equal(pv.channel, 'preview');
+  await m.post(`/items/invoice-reader/versions/${pv.id}/submit`, { rights: 'on' }, '/items/invoice-reader/edit');
+  await reviewAndApprove(pv.id);
+  const after = await db.get('SELECT live_version_id, preview_version_id FROM items WHERE id = ?', [item.id]);
+  assert.equal(after.live_version_id, item.live_version_id, 'a Preview does not replace the Stable version');
+  assert.equal(after.preview_version_id, pv.id);
+  const page = await (await m.go('/items/invoice-reader')).text();
+  assert.match(page, /Try preview 9\.0\.0/);
+  assert.match(page, new RegExp(`compare\\?from=${liveBefore.replace(/\./g, '\\.')}&amp;to=9\\.0\\.0`));
+  const cmp = await (await fetch(`${base}/items/invoice-reader/compare?from=${liveBefore}&to=9.0.0`)).text();
+  assert.match(cmp, /What changed from/);
+  assert.match(cmp, /core\/wait/);
+  assert.match(cmp, /Adds a waiting agent/);
+  // drafts are compared only by the publisher and reviewers
+  await m.upload('/items/invoice-reader/versions', '/items/invoice-reader/edit', { version: '9.1.0' }, JSON.stringify(two), 'b.json');
+  assert.equal((await fetch(`${base}/items/invoice-reader/compare?from=9.0.0&to=9.1.0`)).status, 404);
+  assert.equal((await m.go('/items/invoice-reader/compare?from=9.0.0&to=9.1.0')).status, 200);
+  // a newer Stable version takes over and the older Preview is no longer offered
+  const sv = await db.get("SELECT id FROM item_versions WHERE item_id = ? AND version = '9.1.0'", [item.id]);
+  await m.post(`/items/invoice-reader/versions/${sv.id}/submit`, { rights: 'on' }, '/items/invoice-reader/edit');
+  await reviewAndApprove(sv.id);
+  const last = await db.get('SELECT live_version_id, preview_version_id FROM items WHERE id = ?', [item.id]);
+  assert.deepEqual([last.live_version_id, last.preview_version_id], [sv.id, null]);
 });

@@ -10,9 +10,10 @@ roles, settings, lists, mail texts and audit log as the support portal). Pages a
 | Person | Can |
 |---|---|
 | Anyone | Browse and search, open item pages and version history, read the publisher pages |
-| Member (anyone with an account; no approval) | Download (each download is recorded), report an item, apply to publish |
-| Publisher (a member of an approved publisher) | List items, add screenshots, upload versions, send them for review, withdraw an item, manage the publisher's members and signing key |
-| Store reviewer | Approve or refuse publishers (giving a tier), do the technical, content and security reviews of versions, handle reports, withdraw or restore items, publish the signed template catalogue |
+| Member (anyone with an account; no approval) | Download (each download is recorded), rate and review an item they downloaded, report an item, apply to publish |
+| Publisher (a member of an approved publisher) | List items, add screenshots, upload versions, send them for review, reply to ratings, withdraw an item, manage the publisher's members and signing key |
+| Company store admin (a member of a customer company) | Choose whether the company's people download any item or only approved ones, and approve items for the company (**My company's items**) |
+| Store reviewer | Approve or refuse publishers (giving a tier), do the technical, content and security reviews of versions, handle reports, hide a review that breaks the rules, withdraw or restore items, publish the signed template catalogue |
 | Technical, Content, Security reviewer | Do only that review of a version; the security reviewer also hears when the daily check suspends an item |
 | Store manager | Approve publishers and change their tier, give the final approval of reviewed versions, keep the lists and the catalogue, read the audit log |
 | Store auditor | Read the audit log |
@@ -41,6 +42,8 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
    reported and downloaded only by that organisation's people (and the store's staff), never appear in the public
    catalogue, and carry a "Your company only" badge. Private is open by default; a tier change cannot make a
    publisher private or public.
+   A customer company's **store admin** (role Company store admin) can set the company to "Approved items only": its
+   people then download only the items the admin approved and the company's own private items. Staff are never limited.
 2. **Listing.** Name, area and the **category axes** (core, apps, industry, region and law: lists under Setup > Lists),
    and **what it needs**: the hosts it calls, the data it uses, and where its source code is.
 3. **Automatic checks** (below). They also list the web addresses in the file; one the listing does not declare stops
@@ -52,6 +55,8 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
    | Fast | an update with no new hosts, its source given, score under 25 | technical review, one approval |
    | Standard | the rest | technical and content reviews, one approval |
    | Deep | score 50 or more; the source must be given | technical, content and security reviews, two approvals |
+   Customer and community publishers never take the Fast lane, and a community developer's first version of an item
+   takes the Deep lane. Those tiers open when `store.open_tiers` lists them.
 5. **Reviews.** Each with its own checklist (lists `review_checklist`, `review_checklist_content`,
    `review_checklist_security`); "Changes needed" sends the version back with a note.
 6. **Final approval** (`items.approve`). Rules in `src/lib/stages.mjs`: nobody reviews or approves an item of a publisher
@@ -60,9 +65,28 @@ Roles and their permissions can be changed under **Setup > Roles and permissions
    failed one holds it up (`store.verify_required`, on).
 7. **Live,** with a **trust card** on the item page: tier, checks, reviews and lane, hosts, risky steps or signature,
    source, last check, and once verified "Built from source" and "Tested on"; the summary shows as "In plain words".
+   The publisher's **reputation** badges show beside its tier: *Updates regularly* (two or more approved versions in
+   the last year, the latest within 120 days), *Replies quickly* (most written reviews answered, half within 3 days) and
+   *Certified developer* (set by the store under the publisher's review page, `publishers.tier`).
 8. **Daily check** (`store.rescan`, on): the file of every live item's current version is read and checked again; one
    that now fails (a changed file, a replaced publisher key, a new rule) takes its item out at once, tells the publisher
    and the security reviewers, and is logged.
+
+## Update channels and Compare
+
+Each version is uploaded as **Stable** or **Preview**. The highest approved Stable version is the current one (with
+none, the highest Preview); a newer approved Preview is offered beside it ("Try preview"). Every approved version keeps
+its own download link under What's new, so a company can stay on (pin) the version it tested. **Compare**
+(`/items/SLUG/compare?from=A&to=B`, linked from What's new and the review page) lists what changed between two
+versions from the checks: agents added, removed or changed, steps, toolkits, hosts, libraries and the product version it
+needs; new risky steps are called out.
+
+## Collections
+
+Staff with `catalogue.manage` put items that go together into a **collection** (Setup > Collections), such as month-end
+close, and publish it. Anyone sees published collections under Browse > Collections; each person sees only the items
+they may see. **Download all** gives one zip with the current version of each item they may download and a
+`CONTENTS.txt` listing them; each file counts as a download of its item.
 
 ## Automatic checks on every upload
 
@@ -153,6 +177,7 @@ Single sign-on with oneofficeautomation.com (`SSO=on` and the `SSO_*` values, se
 
 ## Later
 
-- Phase 2: the build runner and the summary service themselves (where they run is the owner's decision), customer and
-  community publishers, ratings.
+- Phase 2, left: the build runner and the summary service themselves (where they run is the owner's decision), and
+  opening the customer and community tiers (`store.open_tiers`); the product's Get from Store following a company's
+  approved items and the Preview channel.
 - Phase 3: paid items (pricing, Razorpay Route, ledger, GST invoices, payouts, promotions), as decided on 13 Dec 2026.

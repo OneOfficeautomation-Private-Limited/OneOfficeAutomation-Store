@@ -14,6 +14,7 @@ import { grantRoles } from '@ooa-portals/portal-core/modules/accounts.mjs';
 import { publicKeyOf, keyFingerprint } from '../lib/checks.mjs';
 import { TIERS, openTiers, tierLabel, DEFAULT_OPEN_TIERS } from '../lib/trust.mjs';
 import { seesPublisher } from '../lib/visibility.mjs';
+import { reputation, BADGES } from '../lib/reputation.mjs';
 
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,59}$/;
 export const slugify = (s) => String(s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
@@ -39,6 +40,14 @@ export async function reviewers(db, perm) {
   return db.all(`SELECT DISTINCT u.* FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN role_permissions rp ON rp.role_id = ur.role_id
     WHERE rp.permission = ? AND u.status = 'active'`, [perm]);
 }
+/** The reputation badges of a publisher (lib/reputation.mjs), as badge markup. */
+export async function reputationOf(db, p) {
+  const approved = (await db.all("SELECT v.decided_at FROM item_versions v JOIN items i ON i.id = v.item_id WHERE i.publisher_id = ? AND v.status = 'approved'", [p.id]).catch(() => [])).map((r) => r.decided_at);
+  const reviews = await db.all("SELECT r.created_at, r.reply_at FROM item_ratings r JOIN items i ON i.id = r.item_id WHERE i.publisher_id = ? AND r.body IS NOT NULL AND r.status = 'shown'", [p.id]).catch(() => []);
+  return reputation({ approved, reviews, certified: Boolean(p.certified_at) });
+}
+export const reputationBadges = (codes) => codes.map((c) => html`<span class="badge outline" title="${BADGES[c].text}">${BADGES[c].label}</span>`);
+
 export async function membersOf(db, publisherId) {
   return db.all("SELECT u.* FROM publisher_members m JOIN users u ON u.id = m.user_id WHERE m.publisher_id = ? AND u.status = 'active'", [publisherId]);
 }
@@ -69,6 +78,10 @@ export const publishersModule = {
     // private catalogues (store phase 2): a private publisher belongs to one organisation, and only its people see its items
     id: '003',
     sql: (d) => [d === 'mysql' ? 'ALTER TABLE publishers ADD COLUMN org_id BIGINT NULL' : 'ALTER TABLE publishers ADD COLUMN org_id INTEGER', 'CREATE INDEX ix_publishers_org_id ON publishers (org_id)'],
+  }, {
+    // publisher reputation (store phase 2): its developers passed the certification (set by the store)
+    id: '004',
+    sql: (d) => [d === 'mysql' ? 'ALTER TABLE publishers ADD COLUMN certified_at DATETIME NULL' : 'ALTER TABLE publishers ADD COLUMN certified_at TEXT'],
   }],
   permissions: [
     { key: 'publishers.apply', label: 'Apply to publish', group: 'Store' },
@@ -111,11 +124,12 @@ export const publishersModule = {
         FROM items i LEFT JOIN item_versions v ON v.id = i.live_version_id LEFT JOIN list_items li ON li.list = 'store_categories' AND li.code = i.category
         WHERE i.publisher_id = ? AND i.status = 'live' ORDER BY i.featured DESC, i.name`, [p.name, p.slug, p.org_id ?? null, p.id]);
       const mine = await canPublishFor(ctx, p.id);
+      const rep = await reputationOf(db, p);
       render(ctx, {
         title: p.name, wide: true,
         hero: heroSlim({
           crumbs: [['/', 'Store'], ['/items', 'Browse'], p.name], title: p.name,
-          meta: html`${p.status === 'approved' ? verified(p.tier) : badge(p.status, 'warn')}<span class="mono">${p.slug}</span>
+          meta: html`${p.status === 'approved' ? verified(p.tier) : badge(p.status, 'warn')}${p.status === 'approved' ? reputationBadges(rep) : ''}<span class="mono">${p.slug}</span>
 ${p.website ? html`<a href="${p.website}" rel="noopener nofollow ugc">${p.website.replace(/^https:\/\//, '').replace(/\/$/, '')} ${glyph('external')}</a>` : ''}<span>${items.length} item${items.length === 1 ? '' : 's'}</span>`,
           actions: mine ? html`<a class="btn on-navy" href="/publishers/${p.slug}/manage">Manage</a>` : '',
         }),
@@ -124,7 +138,8 @@ ${p.about ? html`<section aria-labelledby="about"><h2 id="about">About</h2><div 
 <section class="${p.about ? 'section' : ''}" aria-labelledby="items"><h2 id="items">Items</h2>${items.length ? cardGrid(items) : emptyState('Nothing published yet.', { ic: 'layers' })}</section>
 </div><aside class="side">
 <section class="card"><h2>Publisher</h2><dl class="kv"><dt>Id</dt><dd class="mono">${p.slug}</dd>${p.website ? html`<dt>Website</dt><dd><a href="${p.website}" rel="noopener nofollow ugc">${p.website}</a></dd>` : ''}
-<dt>Tier</dt><dd>${p.status === 'approved' ? tierLabel(p.tier) : '—'}</dd><dt>Status</dt><dd>${p.status === 'approved' ? 'Approved by a store reviewer' : p.status}</dd></dl></section>
+<dt>Tier</dt><dd>${p.status === 'approved' ? tierLabel(p.tier) : '—'}</dd><dt>Status</dt><dd>${p.status === 'approved' ? 'Approved by a store reviewer' : p.status}</dd></dl>
+${rep.length ? html`<ul class="small">${rep.map((c) => html`<li><strong>${BADGES[c].label}:</strong> ${BADGES[c].text}</li>`)}</ul>` : ''}</section>
 ${p.public_key ? html`<section class="card"><h2>Toolkit signing key</h2><p class="small">Toolkits from this publisher are signed with this key. To install them, an administrator adds it once under <strong>Toolkits &gt; Publishers</strong> in One CommandCenter.</p>
 <p class="mono small">${p.public_key}</p><p class="small">Fingerprint <span class="mono">${keyFingerprint(p.public_key)}</span></p><p><a class="btn secondary small" href="/publishers/${p.slug}/key.pub">Download ${p.slug}.pub</a></p></section>` : ''}
 </aside></div>`,
@@ -274,6 +289,7 @@ ${field('Toolkit signing key', textarea('public_key', p.public_key, { rows: 2, m
 <dt>Asked by</dt><dd>${by ? html`${by.name} · ${by.email}` : '—'}</dd><dt>Website</dt><dd>${p.website ? html`<a href="${p.website}" rel="noopener nofollow">${p.website}</a>` : '—'}</dd>
 <dt>About</dt><dd>${p.about ? textBlock(p.about) : '—'}</dd><dt>Tier</dt><dd>${p.status === 'approved' ? tierLabel(p.tier) : '—'}</dd>${p.decision_note ? html`<dt>Note</dt><dd>${p.decision_note}</dd>` : ''}</dl>
 ${p.status === 'approved' && has(ctx.user, 'publishers.tier') ? form(ctx, `/review/publishers/${p.id}/tier`, html`<div class="row">${field('Tier', tierChoice(p.tier), 'Only the tiers open now (Setup > Settings, Store).')} ${button('Change tier', { kind: 'secondary' })}</div>`) : ''}
+${p.status === 'approved' && has(ctx.user, 'publishers.tier') ? form(ctx, `/review/publishers/${p.id}/certified`, html`<p>${p.certified_at ? html`Certified developer since ${when(ctx, p.certified_at)} ${button('Remove', { kind: 'secondary', name: 'certified', value: 'no' })}` : button('Mark as certified developer', { kind: 'secondary', name: 'certified', value: 'yes' })}</p>`) : ''}
 ${org ? html`<p class="notice"><span>Private publisher of <strong>${org.name}</strong>: its items are for that organisation's people only.</span></p>` : ''}
 ${form(ctx, `/review/publishers/${p.id}`, html`${p.status !== 'approved' ? html`${field('Tier when approved', tierChoice(p.tier), 'Who is behind this publisher. It goes into the risk score of every version.')}
 ${field('Organisation (Private publisher only)', orgChoice, 'Its items are seen and downloaded only by people of this organisation, and never appear in the public store or catalogues.')}` : ''}
@@ -303,6 +319,15 @@ ${field('Note (sent to the applicant when refused)', input('note', '', { max: 10
       if (!approve) await db.run("UPDATE items SET status = 'withdrawn', withdrawn_reason = ? WHERE publisher_id = ? AND status = 'live'", ['The publisher was suspended.', p.id]);
       await ctx.audit(approve ? 'publisher.approve' : 'publisher.refuse', 'publisher', p.id, { note, ...(approve ? { tier } : {}) });
       await ctx.redirect('/review/publishers', approve ? `${p.name} approved.` : `${p.name} refused.`);
+    });
+    r.post('/review/publishers/:id/certified', need('publishers.tier'), async (req, res) => {
+      const ctx = req.ctx;
+      const p = await db.get("SELECT * FROM publishers WHERE id = ? AND status = 'approved'", [int(req.params.id)]);
+      if (!p) return notFound(ctx);
+      const on = req.body.certified === 'yes';
+      await db.update('publishers', p.id, { certified_at: on ? now() : null });
+      await ctx.audit(on ? 'publisher.certify' : 'publisher.uncertify', 'publisher', p.id);
+      await ctx.redirect(`/review/publishers/${p.id}`, on ? `${p.name}: certified developer.` : `${p.name}: no longer marked certified.`);
     });
     r.post('/review/publishers/:id/tier', need('publishers.tier'), async (req, res) => {
       const ctx = req.ctx;

@@ -79,3 +79,10 @@ ul.stages > li:first-child { border-top: 0; }
 .trust li svg { flex: none; margin-top: 3px; }
 .trust li.t-ok svg { color: var(--ok); }
 .trust li.t-warn svg { color: var(--warn); }
+
+/* ratings and reviews (store phase 2) */
+.stars { color: #b7791f; letter-spacing: 1px; }
+.rating { white-space: nowrap; }
+ul.reviews { list-style: none; padding: 0; margin: 1rem 0 0; }
+ul.reviews > li.review { border-top: 1px solid var(--line, #e2e8f0); padding: .75rem 0; }
+ul.reviews .reply { margin: .5rem 0 0 1rem; padding: .5rem .75rem; border-left: 3px solid var(--line, #e2e8f0); background: var(--soft, #f7f9fc); }

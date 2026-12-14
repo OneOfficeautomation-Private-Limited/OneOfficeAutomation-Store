@@ -54,6 +54,14 @@
       }
     },
     {
+      "code": "company_store_admin",
+      "name": "Company store admin",
+      "shared": "",
+      "grants": {
+        "company.store": "all"
+      }
+    },
+    {
       "code": "content_reviewer",
       "name": "Content reviewer",
       "shared": "",
@@ -251,6 +259,14 @@
       "key": "mail.manage",
       "label": "Change mail texts, see the outbox",
       "group": "Setup",
+      "scopes": [
+        "all"
+      ]
+    },
+    {
+      "key": "company.store",
+      "label": "Decide which store items the company's people may download",
+      "group": "Store",
       "scopes": [
         "all"
       ]

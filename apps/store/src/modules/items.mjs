@@ -13,10 +13,14 @@ import { has } from '@ooa-portals/portal-core/rbac.mjs';
 import { parseMultipart, storeFiles, dropTemp, sendFile, showSize } from '@ooa-portals/portal-core/files.mjs';
 import { form, input, button, textarea, table, when, badge, pager, pageOf, checkbox, heroFull, heroSlim, searchBox, tile, icon, shot, emptyState, glyph } from '@ooa-portals/portal-core/ui.mjs';
 import { KINDS, AXES, areaIcon, areaDesc, worksWith, cardGrid, verified } from '../lib/cards.mjs';
-import { checkTemplate, checkToolkit, compareVersions, VERSION_RE } from '../lib/checks.mjs';
+import { checkTemplate, checkToolkit, compareVersions, VERSION_RE, parseBlocked } from '../lib/checks.mjs';
 import { visibleWhere, seesPublisher } from '../lib/visibility.mjs';
+import { fingerprints, matches, similarWarning, isSimilar } from '../lib/similar.mjs';
+import { companyRule } from './company.mjs';
+import { ratingsSection, ratingShort } from './ratings.mjs';
+import { diffVersions } from '../lib/compare.mjs';
 import { parseHosts, HOST_OK, undeclaredHosts, riskyActions, assessRisk, LANES, REVIEWS, tierLabel } from '../lib/trust.mjs';
-import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify } from './publishers.mjs';
+import { canPublishFor, publishersOf, reviewers, SLUG_RE, slugify, reputationOf, reputationBadges } from './publishers.mjs';
 
 export { KINDS };
 const PAGE = 24;
@@ -28,12 +32,19 @@ export const MAX_IMAGES = 5;
 export const IMAGE_MB = 2;
 const LEVEL_KIND = { error: 'bad', warning: 'warn', info: '' };
 
-/** The highest approved version becomes the live one; the item is live when it has one (unless withdrawn). */
+/** Update channels (store phase 2): a version is Stable or Preview. */
+export const CHANNELS = { stable: 'Stable', preview: 'Preview' };
+/**
+ * The highest approved Stable version becomes the live one (with none, the highest Preview); a Preview newer than it is
+ * offered beside it. The item is live when it has an approved version (unless withdrawn).
+ */
 export async function refreshLive(db, itemId) {
   const item = await db.get('SELECT * FROM items WHERE id = ?', [itemId]);
-  const ok = (await db.all("SELECT id, version FROM item_versions WHERE item_id = ? AND status = 'approved'", [itemId])).sort((a, b) => compareVersions(b.version, a.version));
+  const ok = (await db.all("SELECT id, version, channel FROM item_versions WHERE item_id = ? AND status = 'approved'", [itemId])).sort((a, b) => compareVersions(b.version, a.version));
+  const live = ok.find((v) => v.channel !== 'preview') ?? ok[0];
+  const preview = live ? ok.find((v) => v.channel === 'preview' && compareVersions(v.version, live.version) > 0 && v.id !== live.id) : null;
   const status = item.status === 'withdrawn' ? 'withdrawn' : ok.length ? 'live' : 'draft';
-  await db.update('items', itemId, { live_version_id: ok[0]?.id ?? null, status, updated_at: now() });
+  await db.update('items', itemId, { live_version_id: live?.id ?? null, preview_version_id: preview?.id ?? null, status, updated_at: now() });
 }
 export const checkResults = (checks) => (Array.isArray(checks) ? checks : JSON.parse(checks || '[]'));
 export const showChecks = (checks) => {
@@ -41,6 +52,8 @@ export const showChecks = (checks) => {
   return list.length ? html`<ul class="checks-list">${list.map((c) => html`<li>${badge(c.level === 'error' ? 'Error' : c.level === 'warning' ? 'Check' : 'Info', LEVEL_KIND[c.level])} ${c.text}</li>`)}</ul>` : html`<p class="muted">No findings.</p>`;
 };
 const errorsIn = (checks) => checkResults(checks).filter((c) => c.level === 'error').length;
+/** Known-bad library versions (list store_blocked_libraries), for the toolkit checks. */
+export const blockedLibraries = async (S) => parseBlocked((await S.lists.items('store_blocked_libraries')).map((x) => x.label));
 
 /** What the person may do with an item: see it at all, manage it (publisher), review it. */
 async function access(ctx, item) {
@@ -117,6 +130,16 @@ export const itemsModule = {
     // when the nightly check last read a version's file again (store phase 1)
     id: '006',
     sql: (d) => [d === 'mysql' ? 'ALTER TABLE item_versions ADD COLUMN scanned_at DATETIME NULL' : 'ALTER TABLE item_versions ADD COLUMN scanned_at TEXT'],
+  }, {
+    // similarity check (store phase 2): when the publisher confirmed they hold the rights to content found elsewhere
+    id: '007',
+    sql: (d) => [d === 'mysql' ? 'ALTER TABLE item_versions ADD COLUMN rights_confirmed_at DATETIME NULL' : 'ALTER TABLE item_versions ADD COLUMN rights_confirmed_at TEXT'],
+  }, {
+    // update channels (store phase 2): each version is Stable or Preview; the item offers its newest Preview beside the live one
+    id: '008',
+    sql: (d) => (d === 'mysql'
+      ? ["ALTER TABLE item_versions ADD COLUMN channel VARCHAR(20) NOT NULL DEFAULT 'stable'", 'ALTER TABLE items ADD COLUMN preview_version_id BIGINT NULL']
+      : ["ALTER TABLE item_versions ADD COLUMN channel TEXT NOT NULL DEFAULT 'stable'", 'ALTER TABLE items ADD COLUMN preview_version_id INTEGER']),
   }],
   permissions: [
     { key: 'items.download', label: 'Download templates and toolkits', group: 'Store' },
@@ -156,6 +179,17 @@ export const itemsModule = {
       items: [
         ['delete', '*/delete*'], ['remove', '*/remove*'], ['run-code', 'ooa.coded/*'], ['javascript', '*/*javascript*'], ['execute', '*/execute*'],
         ['command', '*/*command'], ['send', '*/send*'], ['web-calls', 'ooa.rest/*'], ['credentials', 'ooa.credential_manager/*'],
+      ].map(([code, label]) => ({ code, label })),
+    },
+    {
+      name: 'store_blocked_libraries', label: 'Blocked library versions',
+      help: 'Libraries with known security problems. Each label: group:artifact < first good version — reason (group may be *). A toolkit holding an older version fails its checks; the daily check takes a live one out.',
+      items: [
+        ['log4shell', 'org.apache.logging.log4j:log4j-core < 2.17.1 — Log4Shell, CVE-2021-44228'],
+        ['text4shell', 'org.apache.commons:commons-text < 1.10.0 — CVE-2022-42889'],
+        ['spring4shell', 'org.springframework:spring-beans < 5.3.18 — Spring4Shell, CVE-2022-22965'],
+        ['snakeyaml', 'org.yaml:snakeyaml < 2.0 — CVE-2022-1471'],
+        ['jackson-databind', 'com.fasterxml.jackson.core:jackson-databind < 2.13.4.2 — CVE-2022-42003'],
       ].map(([code, label]) => ({ code, label })),
     },
     {
@@ -302,7 +336,7 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
         badges: [`${total} item${total === 1 ? '' : 's'} in the store`, `${pubs.length} publisher${pubs.length === 1 ? '' : 's'}`],
         search: { placeholder: 'Search templates and toolkits' }, filters, sort, state, result, groups, groupsLabel: 'Areas and types',
         columns: [
-          { key: 'name', label: 'Name', width: 36, cls: 'wrap', html: (i) => `<div class="item-row">${i.image_id ? `<img src="/items/${esc(i.slug)}/images/${esc(i.image_id)}" alt="" width="56" height="40" loading="lazy">` : ''}<div><a href="/items/${esc(i.slug)}"><strong>${esc(i.name)}</strong></a>${i.publisher_org ? ' <span class="badge navy">Your company only</span>' : ''}${Number(i.featured) ? ' <span class="badge navy">Featured</span>' : ''}<br><span class="muted">${esc(i.summary)}</span></div></div>` },
+          { key: 'name', label: 'Name', width: 36, cls: 'wrap', html: (i) => `<div class="item-row">${i.image_id ? `<img src="/items/${esc(i.slug)}/images/${esc(i.image_id)}" alt="" width="56" height="40" loading="lazy">` : ''}<div><a href="/items/${esc(i.slug)}"><strong>${esc(i.name)}</strong></a>${i.publisher_org ? ' <span class="badge navy">Your company only</span>' : ''}${Number(i.featured) ? ' <span class="badge navy">Featured</span>' : ''}${Number(i.rating_count) ? ` <span class="rating muted small">★ ${Number(i.rating_avg).toFixed(1)} (${Number(i.rating_count)})</span>` : ''}<br><span class="muted">${esc(i.summary)}</span></div></div>` },
           { key: 'kind', label: 'Type', width: 10, html: (i) => esc(KINDS[i.kind] ?? i.kind) },
           { key: 'category_label', label: 'Area', width: 12, html: (i) => esc(i.category_label ?? i.category) },
           { key: 'publisher_name', label: 'Publisher', width: 16, cls: 'wrap', html: (i) => `<a href="/publishers/${esc(i.publisher_slug)}">${esc(i.publisher_name)}</a>` },
@@ -325,6 +359,9 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const versions = await db.all(`SELECT * FROM item_versions WHERE item_id = ?${can.manage || can.review ? '' : " AND status = 'approved'"}`, [item.id]);
       versions.sort((a, b) => compareVersions(b.version, a.version));
       const live = versions.find((v) => v.id === item.live_version_id);
+      const preview = versions.find((v) => v.id === item.preview_version_id);
+      // the approved version just below one, for "Compare with"
+      const prevOf = (v) => versions.find((x) => x.status === 'approved' && x.id !== v.id && compareVersions(x.version, v.version) < 0);
       const images = await db.all('SELECT * FROM item_images WHERE item_id = ? ORDER BY sort, id', [item.id]);
       const manifest = live?.manifest ? JSON.parse(live.manifest) : null;
       const licence = await S.lists.label('store_licences', item.licence);
@@ -332,7 +369,8 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
       const area = item.category_label ?? item.category;
       const tags = await tagsOf(item.id);
       const tagRows = (await axes()).map((a) => ({ ...a, chosen: a.items.filter((c) => tags[a.axis].has(c.code)) })).filter((a) => a.chosen.length);
-      const download = live && item.status === 'live' ? `/items/${item.slug}/versions/${live.version}/download` : null;
+      const rule = await companyRule(db, ctx.user, item);
+      const download = live && item.status === 'live' && !rule.limited ? `/items/${item.slug}/versions/${live.version}/download` : null;
       const checked = live ? await verified_(live.id) : {};
       const plain = checked.summary?.status === 'passed' && checked.summary.result.summary ? checked.summary.result : null;
       render(ctx, {
@@ -340,25 +378,27 @@ ${newest.length ? cardGrid(newest) : emptyState('Nothing published yet. The firs
         hero: heroSlim({
           crumbs: [['/', 'Store'], [`/items?kind=${item.kind}`, `${KINDS[item.kind]}s`], [`/items?category=${item.category}`, area], item.name],
           title: item.name, lead: item.summary,
-          meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? verified(pub.tier) : ''}
-<span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>
+          meta: html`<span>By <a href="/publishers/${pub.slug}">${pub.name}</a></span>${pub.status === 'approved' ? html`${verified(pub.tier)}${reputationBadges(await reputationOf(db, pub))}` : ''}
+<span class="badge outline">${KINDS[item.kind]}</span><span class="badge outline">${area}</span>${live ? html`<span class="badge outline">Version ${live.version}</span>` : ''}<span class="badge outline">${worksWith(live?.min_product)}</span>${ratingShort(item)}
 ${Number(item.featured) ? html`<span class="badge navy">Featured</span>` : ''}${can.private ? html`<span class="badge navy">Your company only</span>` : ''}${item.status !== 'live' ? badge(item.status, 'warn') : ''}`,
-          actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
+          actions: html`${download ? html`<a class="btn on-navy big" href="${download}">${glyph('download')} Download ${live.version}</a>` : ''}${download && preview ? html`<a class="btn secondary" href="/items/${item.slug}/versions/${preview.version}/download">Try preview ${preview.version}</a>` : ''}${can.manage ? html`<a class="btn secondary" href="/items/${item.slug}/edit">Manage</a>` : ''}`,
         }),
         body: html`${item.status === 'withdrawn' && item.withdrawn_reason ? html`<div class="notice warn">Withdrawn: ${item.withdrawn_reason}</div>` : ''}
+${rule.limited ? html`<div class="notice warn"><span>Your company allows only the items its store admin approved. ${rule.admin ? 'Approve it below to download it.' : 'Ask your company\'s store admin to approve this one.'}</span></div>` : ''}
+${rule.admin && item.status === 'live' && !can.private ? form(ctx, `/company/store/items/${item.id}`, html`<input type="hidden" name="back" value="/items/${item.slug}"><p>${rule.approved ? html`${badge('Approved for your company', 'ok')} ${button('Remove approval', { kind: 'secondary', name: 'approve', value: 'no' })}` : button('Approve for my company', { kind: 'secondary', name: 'approve', value: 'yes' })}</p>`) : ''}
 <div class="split"><div class="main">
 ${images.length ? html`<div class="gallery">${images.map((im) => html`<figure><a href="/items/${item.slug}/images/${im.id}"><img src="/items/${item.slug}/images/${im.id}" alt="${im.caption || `${item.name}, picture`}" loading="lazy"></a>${im.caption ? html`<figcaption>${im.caption}</figcaption>` : ''}</figure>`)}</div>`
     : html`<div class="item-visual">${icon(areaIcon(item.category), { cls: 'big' })}<span>${KINDS[item.kind]} · ${area}</span></div>`}
-<nav class="tabs" aria-label="On this page"><a href="#overview">Overview</a><a href="#whats-new">What's new</a><a href="#details">Details</a></nav>
+<nav class="tabs" aria-label="On this page"><a href="#overview">Overview</a><a href="#whats-new">What's new</a><a href="#details">Details</a><a href="#ratings">Ratings</a></nav>
 <section id="overview" aria-labelledby="h-overview"><h2 id="h-overview">Overview</h2>${item.description ? html`<div class="prose">${textBlock(item.description)}</div>` : html`<p>${item.summary}</p>`}
 ${plain ? html`<div class="card soft"><h3>In plain words</h3><p>${plain.summary}</p>${plain.does?.length ? html`<p class="small"><strong>What it does:</strong> ${plain.does.join('; ')}</p>` : ''}${plain.touches?.length ? html`<p class="small"><strong>What it touches:</strong> ${plain.touches.join('; ')}</p>` : ''}<p class="muted small">Written by a model from the file and the listing, and read by a store reviewer.</p></div>` : ''}
 <div class="card soft"><h3>How to use it</h3>${howTo(item, pub)}<p class="muted small">Items come from their publishers. Check what an item does and test it before you use it in production.</p></div></section>
 <section id="whats-new" class="section" aria-labelledby="h-new"><h2 id="h-new">What's new</h2>${table(versions, [
-  { label: 'Version', cell: (v) => html`${v.version}${v.id === item.live_version_id ? html` ${badge('Current', 'ok')}` : ''}${v.status !== 'approved' ? html` ${badge(v.status, 'warn')}` : ''}` },
+  { label: 'Version', cell: (v) => html`${v.version}${v.id === item.live_version_id ? html` ${badge('Current', 'ok')}` : ''}${v.channel === 'preview' ? html` ${badge('Preview', 'warn')}` : ''}${v.status !== 'approved' ? html` ${badge(v.status, 'warn')}` : ''}` },
   { label: 'Works with', cell: (v) => (v.min_product ? `${v.min_product} or later` : 'Any version') },
   { label: 'Approved', cell: (v) => when(ctx, v.decided_at) },
-  { label: 'What changed', cell: (v) => v.notes ?? '' },
-  { label: '', cell: (v) => (v.status === 'approved' && item.status === 'live' ? html`<a href="/items/${item.slug}/versions/${v.version}/download">Download</a>` : '') },
+  { label: 'What changed', cell: (v) => html`${v.notes ?? ''}${prevOf(v) ? html` <a class="small" href="/items/${item.slug}/compare?from=${prevOf(v).version}&amp;to=${v.version}">Compare with ${prevOf(v).version}</a>` : ''}` },
+  { label: '', cell: (v) => (v.status === 'approved' && item.status === 'live' && !rule.limited ? html`<a href="/items/${item.slug}/versions/${v.version}/download">Download</a>` : '') },
 ], { empty: 'No approved version yet.' })}</section>
 <section id="details" class="section" aria-labelledby="h-details"><h2 id="h-details">Details</h2><div class="card"><dl class="kv">
 ${live ? html`<dt>File size</dt><dd>${showSize(Number(live.size))}</dd><dt>SHA-256</dt><dd class="mono small">${live.sha256}</dd>` : ''}
@@ -370,16 +410,18 @@ ${item.source_url ? html`<dt>Source code</dt><dd><a href="${item.source_url}" re
 <dt>Licence</dt><dd>${licence}${item.licence_text ? html`<div class="pre small">${item.licence_text}</div>` : ''}</dd>
 ${item.kind === 'toolkit' && item.toolkit_id ? html`<dt>Toolkit id</dt><dd class="mono">${item.toolkit_id}</dd>` : ''}
 ${manifest?.agents ? html`<dt>Agents</dt><dd>${manifest.agents.length}</dd>` : ''}
+${manifest?.libraries?.length ? html`<dt>Libraries</dt><dd>${manifest.libraries.map((l) => `${l.artifact} ${l.version ?? ''}`.trim()).join(', ')}</dd>` : ''}
 ${manifest?.toolkits?.length ? html`<dt>Needs toolkits</dt><dd class="mono small">${manifest.toolkits.join(', ')}</dd>` : ''}
 ${tagRows.map((a) => html`<dt>${a.label}</dt><dd>${a.chosen.map((c, n) => html`${n ? ', ' : ''}<a href="/items?${a.axis}=${c.code}">${c.label}</a>`)}</dd>`)}
 ${item.tags ? html`<dt>Tags</dt><dd>${item.tags}</dd>` : ''}
 <dt>Support</dt><dd>${support}</dd>
 ${item.homepage ? html`<dt>More</dt><dd><a href="${item.homepage}" rel="noopener nofollow">${item.homepage}</a></dd>` : ''}
 </dl></div></section>
+${await ratingsSection(ctx, item, { manage: can.manage })}
 </div>
 <aside class="side">
 <section class="card">${download ? html`<p><a class="btn big block" href="${download}">Download ${live.version}</a></p>
-<p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">No version to download.</p>`}
+<p class="muted small">${ctx.user ? '' : 'Downloading needs an account (free). '}${showSize(Number(live.size))} · ${Number(item.downloads)} download${Number(item.downloads) === 1 ? '' : 's'}</p>` : html`<p class="muted">${rule.limited ? 'Not approved by your company yet.' : 'No version to download.'}</p>`}
 <dl class="kv"><dt>Publisher</dt><dd><a href="/publishers/${pub.slug}">${pub.name}</a></dd><dt>Version</dt><dd>${live?.version ?? '—'}</dd><dt>Support</dt><dd>${support}</dd></dl>
 ${ctx.user && item.status === 'live' ? html`<p class="small"><a href="/items/${item.slug}/report">Report this item</a></p>` : ''}</section>
 ${await trustCard(ctx, item, pub, live, checked)}
@@ -399,6 +441,36 @@ ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Fea
       createReadStream(path.join(S.config.dataDir, 'files', f.path)).on('error', () => res.destroy()).pipe(res);
     });
 
+    // what changed between two versions (lib/compare.mjs): approved ones for everyone, any for the publisher and reviewers
+    r.get('/items/:slug/compare', async (req, res) => {
+      const ctx = req.ctx;
+      const item = await db.get('SELECT * FROM items WHERE slug = ?', [str(req.params.slug, 60)]);
+      if (!item) return notFound(ctx);
+      const can = await access(ctx, item);
+      if (!can.see) return notFound(ctx);
+      const pick = (v) => db.get(`SELECT * FROM item_versions WHERE item_id = ? AND version = ?${can.manage || can.review ? '' : " AND status = 'approved'"}`, [item.id, str(v, 40)]);
+      const from = await pick(req.query.from);
+      const to = await pick(req.query.to);
+      if (!from || !to) return notFound(ctx);
+      const parse = (v) => ({ ...v, manifest: JSON.parse(v.manifest || '{}') });
+      const d = diffVersions(item.kind, parse(from), parse(to), (await S.lists.items('store_risky_actions')).map((x) => x.label));
+      const list = (xs) => (xs.length ? html`<ul class="small">${xs.map((x) => html`<li class="mono">${x}</li>`)}</ul>` : html`<span class="muted">—</span>`);
+      render(ctx, {
+        title: `${item.name}: ${from.version} to ${to.version}`, wide: true,
+        body: html`<p class="muted"><a href="/items/${item.slug}#whats-new">${item.name}</a></p><h1>What changed from ${from.version} to ${to.version}</h1>
+${to.notes ? html`<p>${to.notes}</p>` : ''}
+${d.riskyAdded.length ? html`<div class="notice warn"><span>New risky steps: <span class="mono">${d.riskyAdded.join(', ')}</span>. Check what they do before you install it.</span></div>` : ''}
+${d.minProduct ? html`<p>Works with: ${d.minProduct.from ? `${d.minProduct.from} or later` : 'any version'} → ${d.minProduct.to ? `${d.minProduct.to} or later` : 'any version'}</p>` : ''}
+${d.same ? html`<p class="muted">The checks see no difference in what it holds, the hosts it calls or the steps it uses.</p>` : table(d.rows, [
+  { label: 'What', cell: (r) => r.what },
+  { label: 'Added', cell: (r) => list(r.added) },
+  { label: 'Removed', cell: (r) => list(r.removed) },
+  { label: 'Changed', cell: (r) => list(r.changed) },
+])}
+<p class="muted small section">From what the store's checks read in each file. Hosts and steps are what a template or toolkit may reach and do: new ones are worth a look before you update.</p>`,
+      });
+    });
+
     r.get('/items/:slug/versions/:version/download', need('items.download'), async (req, res) => {
       const ctx = req.ctx;
       const item = await db.get('SELECT * FROM items WHERE slug = ?', [str(req.params.slug, 60)]);
@@ -407,6 +479,7 @@ ${can.review && item.status === 'live' ? html`<section class="card soft"><h2>Fea
       const v = await db.get('SELECT * FROM item_versions WHERE item_id = ? AND version = ?', [item.id, str(req.params.version, 40)]);
       // others download approved versions of live items; the publisher and reviewers may fetch any version to check it
       if (!v || !can.see || (!(item.status === 'live' && v.status === 'approved') && !can.manage && !can.review)) return notFound(ctx);
+      if (!can.manage && !can.review && (await companyRule(db, ctx.user, item)).limited) return forbidden(ctx);
       const f = await db.get('SELECT * FROM files WHERE id = ?', [v.file_id]);
       if (item.status === 'live' && v.status === 'approved') {
         await db.insert('downloads', { item_id: item.id, version_id: v.id, user_id: ctx.user.id, at: now(), ip: ctx.ip ?? null });
@@ -530,6 +603,21 @@ ${field('Source code', input('source_url', it.source_url, { max: 300, placeholde
       return { values: v, tags: await readTags(body) };
     }
 
+    /**
+     * Other publishers' items that hold the same content (lib/similar.mjs): their approved versions and those in review.
+     * A private publisher's item is not named to people outside its company.
+     */
+    async function similarTo(item, manifest, sha) {
+      const rows = await db.all(`SELECT v.manifest, v.sha256, i.id AS item_id, i.slug, i.name, p.name AS publisher_name, p.org_id FROM item_versions v
+        JOIN items i ON i.id = v.item_id JOIN publishers p ON p.id = i.publisher_id
+        WHERE i.publisher_id <> ? AND i.kind = ? AND v.status IN ('approved', 'in_review')`, [item.publisher_id, item.kind]);
+      const others = rows.map((r) => ({
+        item_id: r.item_id, slug: r.slug, name: r.org_id ? "a company's private item" : r.name, publisher_name: r.org_id ? 'a private publisher' : r.publisher_name,
+        prints: fingerprints(item.kind, JSON.parse(r.manifest || '{}'), r.sha256),
+      }));
+      return matches(fingerprints(item.kind, manifest, sha), others);
+    }
+
     /** The risk of a version being sent: lib/trust.mjs assessRisk on what the store knows of it. */
     async function riskOf(item, p, v) {
       const man = JSON.parse(v.manifest || '{}');
@@ -540,6 +628,7 @@ ${field('Source code', input('source_url', it.source_url, { max: 300, placeholde
         tier: p.tier, kind: item.kind, warnings: checkResults(v.checks).filter((c) => c.level === 'warning').length,
         undeclared: undeclaredHosts(man.hosts, parseHosts(item.declared_hosts)), risky: riskyActions(man.actions ?? [], patterns),
         source: Boolean(item.source_url), hasApproved: approved.length > 0, newHosts: (man.hosts ?? []).some((h) => !before.has(h)),
+        similar: isSimilar(checkResults(v.checks)),
       });
     }
 
@@ -597,12 +686,12 @@ ${line(true, 'Last scanned:', when(ctx, live.scanned_at ?? live.decided_at))}
 ${item.status === 'withdrawn' ? html`<p class="flash warn">Withdrawn${item.withdrawn_reason ? `: ${item.withdrawn_reason}` : ''}. A reviewer can put it back.</p>` : ''}
 <section class="card"><h2>Versions</h2>
 ${table(versions, [
-  { label: 'Version', cell: (v) => v.version },
+  { label: 'Version', cell: (v) => html`${v.version}${v.channel === 'preview' ? html` ${badge('Preview', 'warn')}` : ''}` },
   { label: 'State', cell: (v) => html`${badge(v.status.replace('_', ' '), v.status === 'approved' ? 'ok' : v.status === 'refused' ? 'bad' : 'warn')}${v.lane ? html` <span class="muted small">${LANES[v.lane]?.label} lane</span>` : ''}` },
   { label: 'Checks', cell: (v) => html`<details><summary>${errorsIn(v.checks) ? `${errorsIn(v.checks)} error(s)` : 'Passed'}</summary>${showChecks(v.checks)}</details>` },
   { label: 'File', cell: (v) => html`<a href="/items/${item.slug}/versions/${v.version}/download">${v.file_name}</a> <span class="muted">${showSize(Number(v.size))}</span>` },
   { label: 'Note', cell: (v) => html`<span class="muted">${v.decision_note ?? ''}</span>` },
-  { label: '', cell: (v) => html`${v.status === 'draft' && !errorsIn(v.checks) ? form(ctx, `/items/${item.slug}/versions/${v.id}/submit`, button('Send for review'), { cls: 'inline' }) : ''}
+  { label: '', cell: (v) => html`${v.status === 'draft' && !errorsIn(v.checks) ? form(ctx, `/items/${item.slug}/versions/${v.id}/submit`, html`${isSimilar(checkResults(v.checks)) ? html`<p class="small">${checkbox('rights', false, 'I hold the rights to the content the checks found in another item')}</p>` : ''}${button('Send for review')}`, { cls: 'inline' }) : ''}
 ${['draft', 'refused'].includes(v.status) ? form(ctx, `/items/${item.slug}/versions/${v.id}/delete`, button('Delete', { kind: 'secondary' }), { cls: 'inline' }) : ''}` },
 ], { empty: 'No version yet.' })}
 ${keyMissing ? html`<p class="flash warn">Add the publisher's signing key on <a href="/publishers/${p.slug}/manage">the publisher page</a> before uploading a toolkit.</p>` : ''}
@@ -610,6 +699,7 @@ ${item.status !== 'withdrawn' ? form(ctx, `/items/${item.slug}/versions`, html`<
 ${field('Version', input('version', '', { required: true, max: 40, placeholder: '1.0.0' }))}
 ${field('Works with product version (from)', input('min_product', '', { max: 40, placeholder: 'e.g. 0.2.0; empty: any' }))}</div>
 ${field('What changed', input('notes', '', { max: 1000 }))}
+${field('Channel', select('channel', [{ value: 'stable', label: 'Stable: becomes the current version once approved' }, { value: 'preview', label: 'Preview: offered beside the current version, for people who want to try it' }], 'stable'))}
 ${field(item.kind === 'toolkit' ? 'Signed toolkit jar' : 'Agent bundle (.json from Export on Build > Agents, Public tab)', html`<input type="file" name="file" required accept="${item.kind === 'toolkit' ? '.jar' : '.json'}">`, `Up to ${maxMb} MB. Checked as soon as it arrives.`)}
 <p>${button('Upload and check')}</p>`, { multipart: true }) : ''}</section>
 <section class="card"><h2>Listing</h2>${await listingForm(ctx, `/items/${item.slug}/edit`, item, p)}</section>
@@ -656,16 +746,19 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (await db.get('SELECT id FROM item_versions WHERE item_id = ? AND version = ?', [item.id, version])) { await drop(); return ctx.redirect(back, `Version ${version} exists. Delete it first (if not approved) or use a new number.`, 'error'); }
       const buf = await readFile(f.tmp);
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
-      const checked = item.kind === 'toolkit' ? checkToolkit(buf, p) : checkTemplate(buf);
+      const checked = item.kind === 'toolkit' ? checkToolkit(buf, p, { blocked: await blockedLibraries(S) }) : checkTemplate(buf);
       const approvedNewer = (await db.all("SELECT version FROM item_versions WHERE item_id = ? AND status = 'approved'", [item.id])).some((v) => compareVersions(v.version, version) >= 0);
       if (approvedNewer) checked.results.push({ level: 'warning', text: 'An approved version has the same or a higher number; this one will not become the current version.' });
       const notDeclared = undeclaredHosts(checked.manifest?.hosts, parseHosts(item.declared_hosts));
       if (notDeclared.length) checked.results.push({ level: 'warning', text: `Not on the listing's "Hosts it calls": ${notDeclared.join(', ')}. Add them to the listing before sending it for review.` });
+      const similar = checked.manifest ? similarWarning(await similarTo(item, checked.manifest, f.sha256)) : null;
+      if (similar) checked.results.push(similar);
       const { kept, problems } = await storeFiles(S, [f], ctx.user.id);
       if (!kept.length) return ctx.redirect(back, problems.join(' ') || 'The file was refused.', 'error');
       const id = await db.insert('item_versions', {
         item_id: item.id, version, notes: str(parsed.fields.notes, 1000) || null, min_product: minProduct || null, file_id: kept[0].id, sha256: f.sha256,
         size: f.size, file_name: f.name, status: 'draft', checks: checked.results, manifest: checked.manifest, created_by: ctx.user.id, created_at: now(),
+        channel: parsed.fields.channel === 'preview' ? 'preview' : 'stable',
       });
       await ctx.audit('version.upload', 'item', item.id, { version, errors: errorsIn(checked.results) });
       const errs = errorsIn(checked.results);
@@ -684,10 +777,12 @@ ${item.status !== 'withdrawn' ? html`<section class="card"><h2>Withdraw</h2>${fo
       if (item.status === 'withdrawn') return ctx.redirect(`/items/${item.slug}/edit`, 'The item is withdrawn.', 'error');
       const notDeclared = undeclaredHosts(JSON.parse(v.manifest || '{}').hosts, parseHosts(item.declared_hosts));
       if (notDeclared.length) return ctx.redirect(`/items/${item.slug}/edit`, `Declare every host the file calls first (Listing, "Hosts it calls"): ${notDeclared.join(', ')}.`, 'error');
+      const similar = isSimilar(checkResults(v.checks));
+      if (similar && req.body.rights !== 'on') return ctx.redirect(`/items/${item.slug}/edit`, 'The checks found the same content in another publisher\'s item: tick that you hold the rights to it, then send it again.', 'error');
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [item.publisher_id]);
       const risk = await riskOf(item, p, v);
       if (risk.lane === 'deep' && !item.source_url) return ctx.redirect(`/items/${item.slug}/edit`, `This version takes the Deep review lane (risk ${risk.score}), which needs the source code: add it to the listing ("Source code"), then send it again.`, 'error');
-      await db.update('item_versions', v.id, { status: 'in_review', submitted_at: now(), risk_score: risk.score, lane: risk.lane, risk: risk.reasons });
+      await db.update('item_versions', v.id, { status: 'in_review', submitted_at: now(), risk_score: risk.score, lane: risk.lane, risk: risk.reasons, ...(similar ? { rights_confirmed_at: now() } : {}) });
       for (const rv of await reviewers(db, 'items.review')) {
         await S.mail.queue({ to: rv.email, template: 'version.submitted', locale: rv.locale, vars: { publisher: p.name, item: item.name, version: v.version, kind: KINDS[item.kind], id: v.id } });
       }

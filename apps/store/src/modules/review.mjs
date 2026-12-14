@@ -15,7 +15,7 @@ import { parseMultipart, dropTemp, showSize } from '@ooa-portals/portal-core/fil
 import { form, input, button, textarea, table, when, badge, checkbox } from '@ooa-portals/portal-core/ui.mjs';
 import { checkCatalogue, checkTemplate, checkToolkit, compareVersions, sha256 } from '../lib/checks.mjs';
 import { writeZip } from '../lib/zip.mjs';
-import { KINDS, refreshLive, showChecks, checkResults } from './items.mjs';
+import { KINDS, refreshLive, showChecks, checkResults, blockedLibraries } from './items.mjs';
 import { membersOf, reviewers } from './publishers.mjs';
 import { LANES, REVIEWS, undeclaredHosts, parseHosts } from '../lib/trust.mjs';
 import { stageOf, reviewBlock, approveBlock } from '../lib/stages.mjs';
@@ -50,7 +50,7 @@ export async function rescan(S) {
     else if (sha256(buf) !== r.sha256) results = [{ level: 'error', text: 'The stored file changed after it was approved.' }];
     else {
       const p = await db.get('SELECT * FROM publishers WHERE id = ?', [r.publisher_id]);
-      ({ results, manifest } = r.kind === 'toolkit' ? checkToolkit(buf, p) : checkTemplate(buf));
+      ({ results, manifest } = r.kind === 'toolkit' ? checkToolkit(buf, p, { blocked: await blockedLibraries(S) }) : checkTemplate(buf));
       const extra = undeclaredHosts(manifest?.hosts, parseHosts(r.declared_hosts));
       if (extra.length) results.push({ level: 'warning', text: `Not on the listing's "Hosts it calls": ${extra.join(', ')}.` });
     }
@@ -345,14 +345,15 @@ ${risk.length ? html`<ul class="small">${risk.map((x) => html`<li>${x}</li>`)}</
 <section class="card"><h2>Automatic checks</h2>${showChecks(v.checks)}</section>
 ${verifyCard(ctx, v, vrows, S.config.verify)}
 <section class="card"><h2>What it declares</h2><dl class="kv"><dt>Hosts it calls</dt><dd class="mono small">${item.declared_hosts ?? 'none'}</dd><dt>Found in the file</dt><dd class="mono small">${(manifest?.hosts ?? []).join(', ') || 'none'}</dd>
-<dt>Data</dt><dd>${item.declared_data ?? '—'}</dd><dt>Source code</dt><dd>${item.source_url ? html`<a href="${item.source_url}" rel="noopener nofollow">${item.source_url}</a>` : 'not given'}</dd></dl></section>
+${v.rights_confirmed_at ? html`<dt>Rights</dt><dd>The publisher confirmed they hold the rights to the content found in another item (${when(ctx, v.rights_confirmed_at)}).</dd>` : ''}<dt>Data</dt><dd>${item.declared_data ?? '—'}</dd><dt>Source code</dt><dd>${item.source_url ? html`<a href="${item.source_url}" rel="noopener nofollow">${item.source_url}</a>` : 'not given'}</dd></dl></section>
 <section class="card"><h2>What it holds</h2>
-${item.kind === 'toolkit' && manifest ? html`<dl class="kv"><dt>Class</dt><dd class="mono">${manifest.class}</dd><dt>Publisher in the jar</dt><dd class="mono">${manifest.publisher}</dd><dt>Toolkit id (listing)</dt><dd class="mono">${item.toolkit_id}</dd><dt>Classes</dt><dd>${manifest.classes}</dd></dl>` : ''}
+${item.kind === 'toolkit' && manifest ? html`<dl class="kv"><dt>Class</dt><dd class="mono">${manifest.class}</dd><dt>Publisher in the jar</dt><dd class="mono">${manifest.publisher}</dd><dt>Toolkit id (listing)</dt><dd class="mono">${item.toolkit_id}</dd><dt>Classes</dt><dd>${manifest.classes}</dd><dt>Libraries</dt><dd>${(manifest.libraries ?? []).map((l) => `${l.group ? `${l.group}:` : ''}${l.artifact} ${l.version ?? ''}`.trim()).join(', ') || 'none found'}</dd>${manifest.licences?.length ? html`<dt>Licences to check</dt><dd>${manifest.licences.join(', ')}</dd>` : ''}</dl>` : ''}
 ${item.kind === 'template' && manifest ? html`${table(manifest.agents, [{ label: 'Agent', cell: (a) => a.name }, { label: 'Path', cell: (a) => html`<span class="mono small">${a.path}</span>` }, { label: 'SHA-256', cell: (a) => html`<span class="mono small">${String(a.sha256).slice(0, 12)}…</span>` }])}
 ${manifest.toolkits.length ? html`<p>Toolkits used: <span class="mono">${manifest.toolkits.join(', ')}</span></p>` : ''}` : ''}
 <p><a href="/items/${item.slug}/versions/${v.version}/download">Download the file</a> (${showSize(Number(v.size))}, SHA-256 <span class="mono small">${v.sha256}</span>) and open it on a test installation.</p></section>
 <section class="card"><h2>Listing</h2><p><strong>${item.summary}</strong></p>${item.description ? textBlock(item.description) : ''}
-<p class="muted small">Works with: ${v.min_product ? `${v.min_product} or later` : 'any version'} · What changed: ${v.notes ?? '—'} · Approved before: ${earlier.map((e) => e.version).join(', ') || 'none'}</p></section>
+<p class="muted small">Works with: ${v.min_product ? `${v.min_product} or later` : 'any version'} · What changed: ${v.notes ?? '—'} · Approved before: ${earlier.map((e) => e.version).join(', ') || 'none'}${v.channel === 'preview' ? ' · Channel: Preview' : ''}</p>
+${earlier.length ? html`<p><a href="/items/${item.slug}/compare?from=${earlier[0].version}&amp;to=${v.version}">What changed since ${earlier[0].version}</a></p>` : ''}</section>
 </div><aside class="side">
 ${v.status === 'in_review' ? html`<section class="card"><h2>Reviews</h2><ul class="stages">${stage.needed.map(reviewForm)}</ul></section>
 <section class="card"><h2>Final approval</h2><p class="muted small">${stage.approvals.length} of ${stage.approvalsNeeded}${stage.approvals.length ? html`: ${stage.approvals.map((a) => a.user_name).join(', ')}` : ''}</p>
